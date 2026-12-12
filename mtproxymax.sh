@@ -29,6 +29,9 @@ ADMINS_FILE="${ADMINS_FILE:-${INSTALL_DIR}/admins.conf}"
 PORTAL_DIR="${PORTAL_DIR:-${INSTALL_DIR}/portal}"
 PORTAL_WWW="${PORTAL_WWW:-${PORTAL_DIR}/www}"
 PORTAL_DATA="${PORTAL_DATA:-${PORTAL_WWW}/data.json}"
+IP_RATES_FILE="${INSTALL_DIR}/secret_ip_limits.conf"
+declare -A IP_RATES=()
+IPQOS_PATCH_SHA="ea67fec8b00b20a299dc9353a522931e6b590ebbe9c7fe4525f5bd02e06d1e81"
 SPEED_LIMITS_FILE="${SPEED_LIMITS_FILE:-${INSTALL_DIR}/speed_limits.conf}"
 FLEET_FILE="${FLEET_FILE:-${INSTALL_DIR}/fleet.conf}"
 FLEET_DATA_DIR="${FLEET_DATA_DIR:-${INSTALL_DIR}/fleet_data}"
@@ -891,12 +894,305 @@ load_settings() {
     [[ "$REPLICATION_EXCLUDE" == *"replication.conf"* ]] || REPLICATION_EXCLUDE="${REPLICATION_EXCLUDE},replication.conf"
 }
 
+# Per-secret per-IP rates. Only labels and integer Mbps are stored here.
+ipqos_read() {
+    local name rate
+    IP_RATES=()
+    [ -f "$IP_RATES_FILE" ] || return 0
+    [ -r "$IP_RATES_FILE" ] || { log_error "无法读取密钥单 IP 限速配置"; return 1; }
+    while IFS='|' read -r name rate || [ -n "$name" ]; do
+        [[ "$name" == \#* || -z "$name" ]] && continue
+        if ! [[ "$name" =~ ^[a-zA-Z0-9_-]+$ && "$rate" =~ ^([1-9][0-9]{0,3}|10000)$ ]]; then
+            log_error "密钥单 IP 限速配置无效，请检查 $IP_RATES_FILE"
+            return 1
+        fi
+        IP_RATES[$name]="$rate"
+    done < "$IP_RATES_FILE"
+}
+
+ipqos_format() {
+    if [ "${IP_RATES[$1]:-0}" = 0 ]; then echo "不限速"; else echo "${IP_RATES[$1]} Mbps"; fi
+}
+
+ipqos_write() {
+    local tmp name
+    tmp=$(_mktemp "$INSTALL_DIR") || return 1
+    for name in "${SECRETS_LABELS[@]}"; do
+        [ "${IP_RATES[$name]:-0}" != 0 ] || continue
+        printf '%s|%s\n' "$name" "${IP_RATES[$name]}" >> "$tmp" || { rm -f "$tmp"; return 1; }
+    done
+    mv -f "$tmp" "$IP_RATES_FILE"
+}
+
+# Reconcile against the last committed database while holding the writer lock.
+# Match the original secret on rename, then the label on key rotation.
+ipqos_reconcile() {
+    local name key rest i old
+    local -A owners=() rates=() seen=()
+    ipqos_read || return 1
+    if [ ! -s "$IP_RATES_FILE" ] && [ "${ipqos_new_rate:-0}" = 0 ]; then return 0; fi
+    if [ -s "$SECRETS_FILE" ]; then
+        while IFS='|' read -r name key rest; do
+            [[ "$key" =~ ^[0-9a-fA-F]{32}$ ]] || continue
+            owners[${key,,}]="$name"
+        done < "$SECRETS_FILE"
+    fi
+    for i in "${!SECRETS_LABELS[@]}"; do
+        name="${SECRETS_LABELS[$i]}"
+        key="${SECRETS_KEYS[$i],,}"
+        [[ "$name" =~ ^[a-zA-Z0-9_-]+$ && -n "$key" ]] || return 1
+        [ -z "${seen[$name]:-}" ] || { log_error "密钥标签重复：$name"; return 1; }
+        seen[$name]=1
+        old="${owners[$key]:-$name}"
+        rates[$name]="${IP_RATES[$old]:-0}"
+        if [ "$name" = "${ipqos_new_label:-}" ]; then
+            rates[$name]="${ipqos_new_rate:-0}"
+        fi
+    done
+    IP_RATES=()
+    for name in "${!rates[@]}"; do
+        [ "${rates[$name]}" = 0 ] || IP_RATES[$name]="${rates[$name]}"
+    done
+    if [ "${#IP_RATES[@]}" -gt 0 ]; then ipqos_single_instance || return 1; fi
+    if [ "${#IP_RATES[@]}" -gt 0 ] || [ -s "$IP_RATES_FILE" ]; then
+        ipqos_write || return 1
+    fi
+}
+
+ipqos_single_instance() {
+    if [ -s "$INSTANCES_FILE" ] && awk -F'|' '$1~/^[0-9]+$/ && ($3=="true" || !$3) {found=1} END{exit !found}' "$INSTANCES_FILE"; then
+        log_error "密钥单 IP 限速不支持独立副实例，请先移除副实例。端口池可正常使用。"
+        return 1
+    fi
+}
+
+ipqos_locked() {
+    mkdir -p "$INSTALL_DIR" || return 1
+    if ! command -v flock >/dev/null 2>&1; then
+        local lock="$INSTALL_DIR/.secret-write.d" rc=0
+        mkdir "$lock" 2>/dev/null || { log_error "密钥配置已锁定，请检查 $lock"; return 1; }
+        "$@" || rc=$?
+        rmdir "$lock" || return 1
+        return "$rc"
+    fi
+    {
+        _lock_fd 8 || { log_error "密钥配置正在更新，请稍后重试"; return 1; }
+        "$@"
+    } 8>"$INSTALL_DIR/.secret-write.lock"
+}
+
+ipqos_render() {
+    local i name rate header=false
+    for i in "${!SECRETS_LABELS[@]}"; do
+        [ "${SECRETS_ENABLED[$i]}" = true ] || continue
+        name="${SECRETS_LABELS[$i]}"
+        [ -n "${IP_RATES[$name]:-}" ] || continue
+        rate=$(( IP_RATES[$name] * 1000000 ))
+        if [ "${1:-}" = receipt ]; then
+            printf '%s|%s|%s\n' "$name" "$rate" "$rate"
+        else
+            if ! $header; then printf '\n[access.user_ip_rate_limits]\n'; header=true; fi
+            printf '"%s" = { up_bps = %s, down_bps = %s }\n' "$name" "$rate" "$rate"
+        fi
+    done
+}
+
+ipqos_expected() {
+    printf 'mtpm-ipqos1\n'
+    ipqos_render receipt | LC_ALL=C sort
+}
+
+ipqos_wait() {
+    local expected="$1" actual n
+    for ((n=0; n<25; n++)); do
+        if actual=$(docker exec "$CONTAINER_NAME" cat /dev/shm/mtpm-ipqos 2>/dev/null) && [ "$actual" = "$expected" ]; then
+            return 0
+        fi
+        sleep 0.2
+    done
+    log_error "未能确认引擎已应用密钥单 IP 限速"
+    return 1
+}
+
+ipqos_required() {
+    [ "${IPQOS_BUILD:-}" = true ] || [ -s "${IP_RATES_FILE:-}" ] || [[ "$(cat "$INSTALL_DIR/.telemt_version" 2>/dev/null)" == *-ipqos* ]]
+}
+
+ipqos_preflight() {
+    local result
+    result=$(docker run --rm --network none -v "$1:/etc/telemt:ro" "$2" --mtpm-check /etc/telemt/config.toml) &&
+        [ "$result" = mtpm-ipqos1 ] || { log_error "增强引擎配置预检失败"; return 1; }
+}
+
+ipqos_patch() {
+    local dest="$1" path
+    path="$(dirname "${BASH_SOURCE[0]}")/patches/telemt-user-ip-limit.patch"
+    if [ -r "$path" ]; then
+        cp "$path" "$dest" || return 1
+    else
+        curl -fsSL --max-time 60 "https://raw.githubusercontent.com/${GITHUB_REPO}/main/patches/telemt-user-ip-limit.patch" -o "$dest" || return 1
+    fi
+    printf '%s  %s\n' "$IPQOS_PATCH_SHA" "$dest" | sha256sum -c - >/dev/null || {
+        log_error "引擎补丁校验失败，已取消构建"; return 1
+    }
+}
+
+ipqos_install_policy() {
+    local work="$1" expected="$2" running="$3" upgraded="$4"
+    local IPQOS_BUILD=true IPQOS_MARKER="$work/version" IPQOS_STAGED=true
+    local image="${DOCKER_IMAGE_BASE}:${TELEMT_MIN_VERSION}-${TELEMT_COMMIT}-ipqos1"
+    mkdir "$work/candidate" || return 1
+    generate_telemt_config "$work/candidate/config.toml" || return 1
+    if $upgraded; then
+        build_telemt_image || return 1
+    else
+        printf '%s\n' "${image#*:}" > "$work/version" || return 1
+    fi
+    ipqos_preflight "$work/candidate" "$image" || return 1
+    if $running && $upgraded; then
+        flush_traffic_to_disk 2>/dev/null || true
+        docker stop --timeout 10 "$CONTAINER_NAME" >/dev/null || return 1
+        touch "$work/stopped" || { docker start "$CONTAINER_NAME" >/dev/null; return 1; }
+        docker rename "$CONTAINER_NAME" "$backup_container" || return 1
+        touch "$work/switched" || { docker rename "$backup_container" "$CONTAINER_NAME"; return 1; }
+    fi
+    touch "$work/changed" || return 1
+    ipqos_write || return 1
+    mv -f "$work/version" "$INSTALL_DIR/.telemt_version" || return 1
+    cat "$work/candidate/config.toml" > "$CONFIG_DIR/config.toml" || return 1
+    if ! $running; then
+        log_info "已保存配置，将在下次启动时生效"
+    elif $upgraded; then
+        # Retain the original stopped container until the replacement acknowledges the map.
+        run_proxy_container > "$work/start.log" || return 1
+        ipqos_wait "$expected" || return 1
+        trap - INT TERM HUP
+        docker rm "$backup_container" >/dev/null || log_warn "请检查已停止的旧容器 $backup_container"
+    else
+        docker kill -s SIGHUP "$CONTAINER_NAME" >/dev/null || return 1
+        ipqos_wait "$expected" || return 1
+    fi
+}
+
+ipqos_rollback() {
+    local work="$1" previous="$2" running="$3" file
+    if [ -f "$work/switched" ]; then
+        docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+        docker rename "$backup_container" "$CONTAINER_NAME" || return 1
+    fi
+    if [ -f "$work/changed" ]; then
+        for file in "$IP_RATES_FILE" "$INSTALL_DIR/.telemt_version" "$CONFIG_DIR/config.toml"; do
+            if [ -f "$work/${file##*/}" ]; then
+                cat "$work/${file##*/}" > "$file" || return 1
+            else
+                rm -f "$file" || return 1
+            fi
+        done
+    fi
+    if [ -f "$work/stopped" ]; then
+        docker start "$CONTAINER_NAME" >/dev/null && is_proxy_running || return 1
+    elif $running && [ -f "$work/changed" ]; then
+        docker kill -s SIGHUP "$CONTAINER_NAME" >/dev/null && ipqos_wait "$previous" || return 1
+    fi
+}
+
+# Run the transaction in a subshell so traps and staging variables stay private.
+ipqos_set() (
+    local name="$1" value="$2" i found=false work file previous running=false upgraded=true
+    local backup_container="${CONTAINER_NAME}-ipqos-rollback-$$"
+    load_secrets || return 1
+    for i in "${!SECRETS_LABELS[@]}"; do
+        [ "${SECRETS_LABELS[$i]}" != "$name" ] || found=true
+    done
+    $found || { log_error "密钥 '$name' 未找到"; return 1; }
+    if [ "$value" = 0 ] && [ -z "${IP_RATES[$name]:-}" ]; then log_info "该密钥未设置单 IP 限速"; return 0; fi
+    ipqos_single_instance || return 1
+    docker info >/dev/null 2>&1 || { log_error "Docker 不可用，未修改限速"; return 1; }
+    if is_proxy_running; then
+        running=true
+        if [ "$(docker inspect -f '{{.Config.Image}}' "$CONTAINER_NAME")" = "${DOCKER_IMAGE_BASE}:${TELEMT_MIN_VERSION}-${TELEMT_COMMIT}-ipqos1" ]; then
+            upgraded=false
+        fi
+    fi
+    previous=$(ipqos_expected) || return 1
+    if [ "$value" = 0 ]; then unset 'IP_RATES[$name]'; else IP_RATES[$name]="$value"; fi
+    work=$(mktemp -d "$INSTALL_DIR/.ipqos.XXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    for file in "$IP_RATES_FILE" "$INSTALL_DIR/.telemt_version" "$CONFIG_DIR/config.toml"; do
+        [ ! -f "$file" ] || cp "$file" "$work/" || return 1
+    done
+    trap 'trap - INT TERM HUP; ipqos_rollback "$work" "$previous" "$running" || trap - EXIT; exit 1' INT TERM HUP
+    if ! ipqos_install_policy "$work" "$(ipqos_expected)" "$running" "$upgraded"; then
+        trap - INT TERM HUP
+        log_error "限速更新失败，正在恢复原配置"
+        if ! ipqos_rollback "$work" "$previous" "$running"; then
+            trap - EXIT
+            log_error "恢复失败，已保留备份 $work，请检查容器状态"
+        fi
+        return 1
+    fi
+    trap - INT TERM HUP
+    log_success "$name 单 IP 限速配置：$(ipqos_format "$name")"
+)
+
+secret_speed() {
+    local name="${1:-}" i found=false state
+    if [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && ! [[ "$2" =~ ^(0|[1-9][0-9]{0,3}|10000)$ ]]; }; then
+        log_error "用法：mtproxymax secret speed [标签 [0–10000]]，单位 Mbps"
+        return 1
+    fi
+    if [ "${QOS_LIMIT_MBPS:-0}" != 0 ] || [ -s "$SPEED_LIMITS_FILE" ]; then
+        log_warn "系统 QoS 或 HTB 规则可能进一步限制速度"
+    fi
+    if [ "$#" -eq 2 ]; then
+        check_root
+        if [ "$PROXY_PROTOCOL" = true ] && [ -z "$PROXY_PROTOCOL_TRUSTED_CIDRS" ]; then
+            log_warn "请检查 PROXY 协议的可信上游，限速以引擎识别的来源 IP 为准"
+        fi
+        ipqos_locked ipqos_set "$name" "$2" || return 1
+        ipqos_read
+        return
+    fi
+    ipqos_read || return 1
+    for i in "${!SECRETS_LABELS[@]}"; do
+        [ -z "$name" ] || [ "$name" = "${SECRETS_LABELS[$i]}" ] || continue
+        found=true
+        state=已禁用
+        [ "${SECRETS_ENABLED[$i]}" != true ] || state=已启用
+        printf '  %3d  %-20s %-15s %s\n' "$((i+1))" "${SECRETS_LABELS[$i]}" "$(ipqos_format "${SECRETS_LABELS[$i]}")" "$state"
+    done
+    if ! $found && [ -n "$name" ]; then log_error "密钥 '$name' 未找到"; return 1; fi
+}
+
+show_secret_speed_menu() {
+    local n value name
+    load_secrets || return 1
+    draw_header "密钥单 IP 限速（上传和下载分别计速）"
+    secret_speed || return 1
+    echo "  首次启用需要切换增强引擎，运行中的代理将短暂重启。"
+    read -r -p "  选择密钥编号（0 返回）：" n || return 0
+    [ "$n" != 0 ] || return 0
+    [[ "$n" =~ ^[1-9][0-9]{0,7}$ ]] && [ "$n" -le "${#SECRETS_LABELS[@]}" ] || { log_error "编号无效"; return 1; }
+    name="${SECRETS_LABELS[$((n-1))]}"
+    read -r -p "  $name 每个 IP 的 Mbps（0 取消限速，回车返回）：" value || return 0
+    [ -z "$value" ] || secret_speed "$name" "$value"
+}
+
 # Save secrets database
 save_secrets() {
-    mkdir -p "$INSTALL_DIR"
+    ipqos_locked _save_secrets_locked
+}
+
+_save_secrets_locked() {
+    local previous=""
+    [ ! -f "$SECRETS_FILE" ] || previous=$(cksum < "$SECRETS_FILE")
+    if [ -n "${SECRETS_REV:-}" ] && [ "$previous" != "$SECRETS_REV" ]; then
+        log_error "密钥已被其他进程修改，请重新载入"
+        return 1
+    fi
 
     local tmp
-    tmp=$(_mktemp) || { log_error "无法创建临时文件"; return 1; }
+    tmp=$(_mktemp "$INSTALL_DIR") || { log_error "无法创建临时文件"; return 1; }
 
     echo "# MTProxyMax 密钥数据库——v${VERSION}" > "$tmp"
     echo "# Format: LABEL|SECRET|CREATED_TS|ENABLED|MAX_CONNS|MAX_IPS|QUOTA_BYTES|EXPIRES|NOTES|AD_TAG" >> "$tmp"
@@ -909,8 +1205,23 @@ save_secrets() {
         done
     fi
 
-    chmod 600 "$tmp"
-    mv "$tmp" "$SECRETS_FILE"
+    chmod 600 "$tmp" || return 1
+    local rates_backup=""
+    if [ -f "$IP_RATES_FILE" ]; then
+        rates_backup=$(_mktemp "$INSTALL_DIR") || return 1
+        cp "$IP_RATES_FILE" "$rates_backup" || return 1
+    fi
+    if ! ipqos_reconcile || ! mv "$tmp" "$SECRETS_FILE"; then
+        if [ -n "$rates_backup" ]; then
+            mv "$rates_backup" "$IP_RATES_FILE" || log_error "限速配置恢复失败，备份位于 $rates_backup"
+        else
+            rm -f "$IP_RATES_FILE"
+        fi
+        rm -f "$tmp"
+        return 1
+    fi
+    [ -z "$rates_backup" ] || rm -f "$rates_backup"
+    SECRETS_REV=$(cksum < "$SECRETS_FILE")
 }
 
 # Arrays for secret management
@@ -932,6 +1243,9 @@ load_secrets() {
     # caller such as voucher_redeem.
     local label secret created enabled max_conns max_ips quota expires notes ad_tag
 
+    ipqos_read || return 1
+    SECRETS_REV=""
+    [ ! -f "$SECRETS_FILE" ] || SECRETS_REV=$(cksum < "$SECRETS_FILE")
     SECRETS_LABELS=()
     SECRETS_KEYS=()
     SECRETS_CREATED=()
@@ -1160,10 +1474,19 @@ build_telemt_image() {
     local force="${1:-false}"
 
     local commit="${TELEMT_COMMIT}"
-    local version="${TELEMT_MIN_VERSION}-${commit}"
+    local version="${TELEMT_MIN_VERSION}-${commit}" enhanced=false
+    local REGISTRY_IMAGE="$REGISTRY_IMAGE" marker="${IPQOS_MARKER:-$INSTALL_DIR/.telemt_version}"
+    if [ "${IPQOS_BUILD:-}" = true ] || { [ -n "${IP_RATES_FILE:-}" ] && ipqos_required; }; then
+        enhanced=true
+        version+="-ipqos1"
+        REGISTRY_IMAGE="ghcr.io/${GITHUB_REPO%%/*}/mtproxymax-telemt"
+        commit=66708d2866f3f3a4541c4fa67984d408e71a8af4
+        [ "${commit:0:7}" = "$TELEMT_COMMIT" ] || { log_error "增强补丁与当前引擎版本不匹配"; return 1; }
+    fi
 
     # Skip if image already exists (unless forced)
     if [ "$force" = "false" ] && docker image inspect "${DOCKER_IMAGE_BASE}:${version}" &>/dev/null; then
+        if $enhanced; then echo "$version" > "$marker" || return 1; fi
         return 0
     fi
 
@@ -1171,10 +1494,10 @@ build_telemt_image() {
     log_info "正在拉取预构建的 telemt v${version}..."
     if [ "$force" != "source" ] && docker pull "${REGISTRY_IMAGE}:${version}" 2>/dev/null; then
         docker tag "${REGISTRY_IMAGE}:${version}" "${DOCKER_IMAGE_BASE}:${version}" || return 1
-        docker tag "${DOCKER_IMAGE_BASE}:${version}" "${DOCKER_IMAGE_BASE}:latest" 2>/dev/null || true
+        if ! $enhanced; then docker tag "${DOCKER_IMAGE_BASE}:${version}" "${DOCKER_IMAGE_BASE}:latest" 2>/dev/null || true; fi
         log_success "已拉取 telemt v${version}"
         mkdir -p "$INSTALL_DIR"
-        echo "$version" > "${INSTALL_DIR}/.telemt_version"
+        echo "$version" > "$marker" || return 1
         return 0
     fi
 
@@ -1184,7 +1507,7 @@ build_telemt_image() {
     log_info "包含 Prometheus 指标和 ME 性能修复"
 
     local build_dir
-    build_dir=$(mktemp -d "${TMPDIR:-/tmp}/mtproxymax-build.XXXXXX")
+    build_dir=$(mktemp -d "${TMPDIR:-/tmp}/mtproxymax-build.XXXXXX") || return 1
     _TEMP_FILES+=("$build_dir")
 
     cat > "${build_dir}/Dockerfile" << 'DOCKERFILE_EOF'
@@ -1210,14 +1533,20 @@ STOPSIGNAL SIGINT
 ENTRYPOINT ["telemt"]
 DOCKERFILE_EOF
 
+    if $enhanced; then
+        ipqos_patch "$build_dir/ipqos.patch" || { rm -rf "$build_dir"; return 1; }
+        sed -i '/^ENV CARGO/i COPY ipqos.patch /tmp/ipqos.patch\nRUN git apply --check /tmp/ipqos.patch \&\& git apply /tmp/ipqos.patch' "$build_dir/Dockerfile" || return 1
+        printf '\nENV MTPM_IPQOS=1\n' >> "$build_dir/Dockerfile"
+    fi
+
     log_info "正在从源码编译（首次构建需要几分钟）..."
     if docker build \
         --build-arg "TELEMT_COMMIT=${commit}" \
         -t "${DOCKER_IMAGE_BASE}:${version}" "$build_dir"; then
-        docker tag "${DOCKER_IMAGE_BASE}:${version}" "${DOCKER_IMAGE_BASE}:latest" 2>/dev/null || true
+        if ! $enhanced; then docker tag "${DOCKER_IMAGE_BASE}:${version}" "${DOCKER_IMAGE_BASE}:latest" 2>/dev/null || true; fi
         log_success "已从源代码构建 telemt v${version}"
         mkdir -p "$INSTALL_DIR"
-        echo "$version" > "${INSTALL_DIR}/.telemt_version"
+        echo "$version" > "$marker" || return 1
     else
         log_error "源码构建失败，请检查 Docker 构建日志、可用内存（至少 2 GB）和网络连接"
         rm -rf "$build_dir"
@@ -1282,6 +1611,7 @@ build_faketls_secret() {
 # primary config.toml). Instance configs are written straight to their own file
 # instead of being routed through config.toml, which the running engine watches.
 generate_telemt_config() {
+    if [ "${IPQOS_STAGED:-}" != true ]; then ipqos_read || return 1; fi
     local -a _dparts=()
     local _tp _tv
     local dest="${1:-${CONFIG_DIR}/config.toml}"
@@ -1420,6 +1750,8 @@ TOML_EOF
         [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
         echo "${SECRETS_LABELS[$i]} = \"${SECRETS_KEYS[$i]}\"" >> "$tmp"
     done
+
+    ipqos_render >> "$tmp" || return 1
 
     # Append per-user limits (only sections with non-zero values)
     local has_conns=false has_ips=false has_quota=false has_expires=false has_adtags=false
@@ -2092,7 +2424,7 @@ secret_add() {
     SECRETS_AD_TAGS+=("")
 
     # Save
-    save_secrets
+    save_secrets || return 1
 
     # Hot-reload config (no restart, no dropped connections)
     if [ "$no_restart" != "true" ]; then
@@ -2186,7 +2518,7 @@ secret_remove() {
     SECRETS_NOTES=("${new_notes[@]}")
     SECRETS_AD_TAGS=("${new_adtags[@]}")
 
-    save_secrets
+    save_secrets || return 1
 
     if [ "$no_restart" != "true" ]; then
         reload_proxy_config
@@ -2399,8 +2731,8 @@ secret_rotate() {
     SECRETS_KEYS[$idx]="$new_secret"
     SECRETS_CREATED[$idx]="$(date +%s)"
 
-    save_secrets
-    reload_proxy_config
+    save_secrets || return 1
+    reload_proxy_config || return 1
 
     local full_secret
     full_secret=$(build_faketls_secret "$new_secret")
@@ -2469,8 +2801,8 @@ secret_toggle() {
         fi
     fi
 
-    save_secrets
-    reload_proxy_config
+    save_secrets || return 1
+    reload_proxy_config || return 1
 
     log_success "密钥 '${label}' 当前状态为 ${SECRETS_ENABLED[$idx]}"
 }
@@ -2566,7 +2898,7 @@ secret_set_limits() {
         fi
     fi
 
-    save_secrets
+    save_secrets || return 1
 
     if [ "$no_restart" != "true" ]; then
         reload_proxy_config
@@ -2600,7 +2932,7 @@ secret_edit_note() {
     fi
 
     SECRETS_NOTES[$idx]="$note"
-    save_secrets
+    save_secrets || return 1
     if [ -n "$note" ]; then
         log_success "已为 '${label}' 设置备注：${note}"
     else
@@ -2633,7 +2965,7 @@ secret_set_adtag() {
     [ "$idx" = "-1" ] && { log_error "密钥 '${label}' 未找到"; return 1; }
 
     SECRETS_AD_TAGS[$idx]="$ad_tag"
-    save_secrets
+    save_secrets || return 1
     if [ "$no_restart" != "true" ]; then
         reload_proxy_config
     fi
@@ -2652,7 +2984,7 @@ secret_clear_adtag() {
     [ "$idx" = "-1" ] && { log_error "密钥 '${label}' 未找到"; return 1; }
 
     SECRETS_AD_TAGS[$idx]=""
-    save_secrets
+    save_secrets || return 1
     if [ "$no_restart" != "true" ]; then
         reload_proxy_config
     fi
@@ -2677,7 +3009,7 @@ secret_reenable() {
 
     # Re-enable
     SECRETS_ENABLED[$idx]="true"
-    save_secrets
+    save_secrets || return 1
 
     # Offer quota reset
     local _quota="${SECRETS_QUOTA[$idx]:-0}"
@@ -2813,7 +3145,7 @@ secret_show_limits() {
         echo ""
         draw_header "用户限制"
         echo ""
-        printf "  ${BOLD}%-4s %-16s %-10s %-8s %-12s %-14s${NC}\n" "#" "标签" "最大连接" "最大 IP" "配额" "到期时间"
+        printf "  ${BOLD}%-4s %-16s %-10s %-8s %-12s %-14s %s${NC}\n" "#" "标签" "最大连接" "最大 IP" "配额" "到期时间" "单 IP 限速"
         echo -e "  ${DIM}$(_repeat '─' 70)${NC}"
 
         local i
@@ -2828,8 +3160,8 @@ secret_show_limits() {
             [ "$quota" = "0" ] && quota_fmt="${DIM}∞${NC}" || quota_fmt="$(format_bytes "$quota")"
             [ "$exp" = "0" ] && exp_fmt="${DIM}never${NC}" || exp_fmt="${exp%%T*}"
 
-            printf "  %-4s %-16s %-10b %-8b %-12b %-14b\n" \
-                "$((i+1))" "${SECRETS_LABELS[$i]}" "$conns_fmt" "$ips_fmt" "$quota_fmt" "$exp_fmt"
+            printf "  %-4s %-16s %-10b %-8b %-12b %-14b %s\n" \
+                "$((i+1))" "${SECRETS_LABELS[$i]}" "$conns_fmt" "$ips_fmt" "$quota_fmt" "$exp_fmt" "$(ipqos_format "${SECRETS_LABELS[$i]}")"
         done
         echo ""
         return
@@ -2854,6 +3186,7 @@ secret_show_limits() {
     echo ""
     echo -e "  ${BOLD}'${label}' 的限制：${NC}"
     echo -e "  最大 TCP 连接数：$([ "$conns" = "0" ] && echo "${DIM}不限${NC}" || echo "$conns")"
+    echo "  单 IP 限速：     $(ipqos_format "$label")"
     echo -e "  最大唯一 IP 数： $([ "$ips" = "0" ] && echo "${DIM}不限${NC}" || echo "$ips")"
     echo -e "  流量配额：       $([ "$quota" = "0" ] && echo "${DIM}不限${NC}" || echo "$(format_bytes "$quota")")"
     echo -e "  到期时间：$([ "$exp" = "0" ] && echo "${DIM}永不过期${NC}" || echo "$exp")"
@@ -2882,8 +3215,8 @@ secret_rename() {
     done
 
     SECRETS_LABELS[$idx]="$new_label"
-    save_secrets
-    reload_proxy_config
+    save_secrets || return 1
+    reload_proxy_config || return 1
     log_success "密钥 renamed: '${old_label}' → '${new_label}'"
 }
 
@@ -2908,6 +3241,7 @@ secret_clone() {
         [ "${SECRETS_LABELS[$i]}" = "$new_label" ] && { log_error "密钥 '${new_label}' 已存在"; return 1; }
     done
 
+    local ipqos_new_label="$new_label" ipqos_new_rate="${IP_RATES[$src_label]:-0}"
     SECRETS_LABELS+=("$new_label")
     SECRETS_KEYS+=("$(generate_secret)")
     SECRETS_CREATED+=("$(date +%s)")
@@ -2919,8 +3253,8 @@ secret_clone() {
     SECRETS_NOTES+=("${SECRETS_NOTES[$idx]:-}")
     SECRETS_AD_TAGS+=("${SECRETS_AD_TAGS[$idx]:-}")
 
-    save_secrets
-    reload_proxy_config
+    save_secrets || return 1
+    reload_proxy_config || return 1
 
     local full_secret server_ip
     full_secret=$(build_faketls_secret "${SECRETS_KEYS[${#SECRETS_KEYS[@]}-1]}")
@@ -2960,8 +3294,8 @@ secret_bulk_extend() {
     done
 
     if [ "${extended:-0}" -gt 0 ]; then
-        save_secrets
-        reload_proxy_config
+        save_secrets || return 1
+        reload_proxy_config || return 1
         log_success "Extended ${extended} secret(s) by ${days} days"
     else
         log_info "没有设置到期日期、可供延长的密钥"
@@ -3036,8 +3370,8 @@ secret_import() {
     done < <(sed 's/,/|/g' "$file" 2>/dev/null || cat "$file")
 
     if [ "${added:-0}" -gt 0 ]; then
-        save_secrets
-        reload_proxy_config
+        save_secrets || return 1
+        reload_proxy_config || return 1
     fi
     log_success "已导入 ${added} 个密钥（跳过 ${skipped} 个重复项）"
 }
@@ -3130,8 +3464,8 @@ secret_disable_expired() {
     done
 
     if [ "${disabled:-0}" -gt 0 ]; then
-        save_secrets
-        reload_proxy_config
+        save_secrets || return 1
+        reload_proxy_config || return 1
         if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
             tg_send "⏳ *已停用过期密钥*\n\n已自动禁用 ${disabled} 个超过到期日期的用户密钥：\n${_disabled_list}"
         fi
@@ -3174,8 +3508,8 @@ secret_extend() {
     SECRETS_EXPIRES[$idx]="$new_date"
     # Re-enable if it was disabled due to expiry
     [ "${SECRETS_ENABLED[$idx]}" = "false" ] && SECRETS_ENABLED[$idx]="true"
-    save_secrets
-    reload_proxy_config
+    save_secrets || return 1
+    reload_proxy_config || return 1
     log_success "密钥 '${label}' 已延长 ${days} 天 → ${new_date%%T*}"
 }
 
@@ -3311,7 +3645,7 @@ secret_sort() {
     SECRETS_NOTES=("${new_notes[@]}")
     SECRETS_AD_TAGS=("${new_adtags[@]}")
 
-    save_secrets
+    save_secrets || return 1
     log_success "密钥已按 ${field} 排序"
 }
 
@@ -3521,6 +3855,7 @@ secret_info() {
     echo ""
     echo -e "  ${BOLD}限制：${NC}"
     echo -e "    连接数: $([ "$conns" = "0" ] && echo "unlimited" || echo "$conns")"
+    echo "    单 IP 限速：    $(ipqos_format "$label")"
     echo -e "    IP 数：         $([ "$ips" = "0" ] && echo "unlimited" || echo "$ips")"
     echo -e "    配额：       $([ "$quota" = "0" ] && echo "unlimited" || echo "$(format_bytes "$quota")")"
     if [ "$exp" != "0" ]; then
@@ -3654,7 +3989,7 @@ secret_archive() {
     [ ${#SECRETS_LABELS[@]} -le 1 ] && { log_error "无法归档最后一个密钥"; return 1; }
 
     local archive_file="${INSTALL_DIR}/secrets_archive.conf"
-    echo "${SECRETS_LABELS[$idx]}|${SECRETS_KEYS[$idx]}|${SECRETS_CREATED[$idx]}|${SECRETS_ENABLED[$idx]}|${SECRETS_MAX_CONNS[$idx]:-0}|${SECRETS_MAX_IPS[$idx]:-0}|${SECRETS_QUOTA[$idx]:-0}|${SECRETS_EXPIRES[$idx]:-0}|${SECRETS_NOTES[$idx]:-}|${SECRETS_AD_TAGS[$idx]:-}" >> "$archive_file"
+    echo "${SECRETS_LABELS[$idx]}|${SECRETS_KEYS[$idx]}|${SECRETS_CREATED[$idx]}|${SECRETS_ENABLED[$idx]}|${SECRETS_MAX_CONNS[$idx]:-0}|${SECRETS_MAX_IPS[$idx]:-0}|${SECRETS_QUOTA[$idx]:-0}|${SECRETS_EXPIRES[$idx]:-0}|${SECRETS_NOTES[$idx]:-}|${SECRETS_AD_TAGS[$idx]:-}|${IP_RATES[$label]:-0}" >> "$archive_file"
     chmod 600 "$archive_file"
 
     # Remove from active arrays (inline, no log output)
@@ -3671,8 +4006,8 @@ secret_archive() {
     SECRETS_ENABLED=("${_ne[@]}"); SECRETS_MAX_CONNS=("${_nmc[@]}"); SECRETS_MAX_IPS=("${_nmi[@]}")
     SECRETS_QUOTA=("${_nq[@]}"); SECRETS_EXPIRES=("${_nex[@]}"); SECRETS_NOTES=("${_nn[@]}")
     SECRETS_AD_TAGS=("${_nat[@]}")
-    save_secrets
-    reload_proxy_config
+    save_secrets || return 1
+    reload_proxy_config || return 1
     log_success "密钥 '${label}' 已归档（恢复命令：mtproxymax secret unarchive ${label}）"
 }
 
@@ -3694,7 +4029,9 @@ secret_unarchive() {
         [ "${SECRETS_LABELS[$i]}" = "$label" ] && { log_error "密钥 '${label}' 已存在"; return 1; }
     done
 
-    IFS='|' read -r _l key created enabled mc mi q ex notes ad_tag <<< "$line"
+    local ipqos_new_label="$label" ipqos_new_rate
+    IFS='|' read -r _l key created enabled mc mi q ex notes ad_tag ipqos_new_rate <<< "$line"
+    [[ "${ipqos_new_rate:-0}" =~ ^(0|[1-9][0-9]{0,3}|10000)$ ]] || return 1
     SECRETS_LABELS+=("$label")
     SECRETS_KEYS+=("$key")
     SECRETS_CREATED+=("$created")
@@ -3708,19 +4045,18 @@ secret_unarchive() {
     [[ "$_at" =~ ^[0-9a-fA-F]{32}$ ]] || _at=""
     SECRETS_AD_TAGS+=("$_at")
 
-    # Remove from archive
-    local tmp; tmp=$(_mktemp) || return 1
+    # Keep the archive intact if saving the restored key fails.
+    local tmp; tmp=$(_mktemp "$INSTALL_DIR") || return 1
     grep -v "^${label}|" "$archive_file" > "$tmp" 2>/dev/null || true
-    mv "$tmp" "$archive_file"
-
-    save_secrets
+    save_secrets || { rm -f "$tmp"; return 1; }
+    mv "$tmp" "$archive_file" || return 1
     reload_proxy_config
     log_success "密钥 '${label}' 已从归档恢复"
 }
 
 # List archived secrets
 secret_archive_list() {
-    local label key created enabled _mc _mi _q _ex notes
+    local label key created enabled _mc _mi _q _ex notes _adtag _rate
     local archive_file="${INSTALL_DIR}/secrets_archive.conf"
     if [ ! -f "$archive_file" ] || [ ! -s "$archive_file" ]; then
         log_info "没有已归档的密钥"
@@ -3729,7 +4065,7 @@ secret_archive_list() {
     echo ""
     draw_header "已归档密钥"
     echo ""
-    while IFS='|' read -r label key created enabled _mc _mi _q _ex notes; do
+    while IFS='|' read -r label key created enabled _mc _mi _q _ex notes _adtag _rate; do
         [ -z "$label" ] && continue
         local date_str; date_str=$(_local_from_epoch "$created" '+%Y-%m-%d') || date_str="$created"
         echo -e "  ${DIM}${SYM_OK}${NC} ${BOLD}${label}${NC}  创建时间：${date_str}$([ -n "$notes" ] && echo "  ${DIM}— ${notes}${NC}")"
@@ -3869,8 +4205,8 @@ secret_rename_prefix() {
         fi
     done
     if [ "$count" -gt 0 ]; then
-        save_secrets
-        reload_proxy_config
+        save_secrets || return 1
+        reload_proxy_config || return 1
         log_success "已重命名 ${count} 个前缀为 '${old_p}' 的密钥"
     else
         log_info "未找到前缀为 '${old_p}' 的密钥"
@@ -4246,7 +4582,7 @@ secret_logs() {
 }
 
 # ── 服务器 migration: export/import ──
-MIGRATION_FILES=("$SETTINGS_FILE" "$SECRETS_FILE" "$UPSTREAMS_FILE" "$INSTANCES_FILE" "$_TAGS_FILE" "${INSTALL_DIR}/secrets_archive.conf" "$BANLIST_FILE" "$SPEED_LIMITS_FILE" "$FLEET_FILE" "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE" "${INSTALL_DIR}/pools.conf" "${INSTALL_DIR}/calendar.conf" "${INSTALL_DIR}/webhooks.conf" "${INSTALL_DIR}/geofence.conf" "${INSTALL_DIR}/decoy.conf" "${INSTALL_DIR}/failover.conf" "${INSTALL_DIR}/eco_mode.conf" "$VOUCHERS_FILE" "$ADMINS_FILE")
+MIGRATION_FILES=("$SETTINGS_FILE" "$SECRETS_FILE" "$IP_RATES_FILE" "$UPSTREAMS_FILE" "$INSTANCES_FILE" "$_TAGS_FILE" "${INSTALL_DIR}/secrets_archive.conf" "$BANLIST_FILE" "$SPEED_LIMITS_FILE" "$FLEET_FILE" "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE" "${INSTALL_DIR}/pools.conf" "${INSTALL_DIR}/calendar.conf" "${INSTALL_DIR}/webhooks.conf" "${INSTALL_DIR}/geofence.conf" "${INSTALL_DIR}/decoy.conf" "${INSTALL_DIR}/failover.conf" "${INSTALL_DIR}/eco_mode.conf" "$VOUCHERS_FILE" "$ADMINS_FILE")
 
 migrate_export() {
     local f
@@ -4291,6 +4627,9 @@ migrate_import() {
         base=$(basename "$f")
         [ -f "${tmp}/${base}" ] && { cp "${tmp}/${base}" "$f" && chmod 600 "$f" && restored=$((restored + 1)); }
     done
+    if [ -f "$tmp/secrets.conf" ] && [ ! -f "$tmp/secret_ip_limits.conf" ]; then
+        rm -f "$IP_RATES_FILE"
+    fi
     # Restore profiles and v1.4 directories if present
     [ -d "${tmp}/profiles" ] && { rm -rf "${INSTALL_DIR}/profiles"; cp -r "${tmp}/profiles" "${INSTALL_DIR}/"; }
     [ -d "${tmp}/ssl" ] && { rm -rf "$SSL_DIR"; cp -r "${tmp}/ssl" "$SSL_DIR" 2>/dev/null; }
@@ -4692,7 +5031,7 @@ template_apply() {
         local _idx; _idx=$(_get_secret_idx "$label")
         if [ "$_idx" != "-1" ]; then
             SECRETS_NOTES[$_idx]="$tnotes"
-            save_secrets
+            save_secrets || return 1
         fi
     fi
     log_success "模板 '${name}' 已应用到 '${label}'"
@@ -4739,8 +5078,8 @@ secret_rotate_all() {
         SECRETS_CREATED[$i]="$now"
         count=$((count + 1))
     done
-    save_secrets
-    reload_proxy_config
+    save_secrets || return 1
+    reload_proxy_config || return 1
     log_success "已轮换 ${count} 个密钥，请向用户分享新链接"
     audit_log "secret rotate --all (${count} secrets)"
 }
@@ -5029,7 +5368,7 @@ _mtproxymax_completion() {
             ;;
         secret)
             if [ "$COMP_CWORD" -eq 2 ]; then
-                COMPREPLY=( $(compgen -W "add remove list info rotate clone rename enable disable limits setlimit setlimits link qr note stats sort top search archive unarchive archives generate-links extend bulk-extend disable-expired export import reset-traffic tag untag tags logs quota-reset purge-disabled sub export-json rename-prefix" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "add remove list info rotate clone rename enable disable limits speed setlimit setlimits link qr note stats sort top search archive unarchive archives generate-links extend bulk-extend disable-expired export import reset-traffic tag untag tags logs quota-reset purge-disabled sub export-json rename-prefix" -- "${cur}") )
             fi
             ;;
         upstream)
@@ -7532,7 +7871,7 @@ run_evacuate() {
     echo -e "\n  ── 🚑 ${BOLD}一键紧急服务器迁移与数据清理${NC} ──\n"
     local target_ip="${1:-}" target_user="${2:-root}"
     local conf_files=()
-    for f in secrets.conf pools.conf calendar.conf webhooks.conf geofence.conf decoy.conf failover.conf eco_mode.conf settings.conf upstreams.conf; do
+    for f in secrets.conf secret_ip_limits.conf pools.conf calendar.conf webhooks.conf geofence.conf decoy.conf failover.conf eco_mode.conf settings.conf upstreams.conf; do
         [ -f "${INSTALL_DIR}/$f" ] && conf_files+=("$f")
     done
     if [ -z "$target_ip" ]; then
@@ -9480,6 +9819,7 @@ is_proxy_running() {
 }
 
 run_proxy_container() {
+    if [ -s "$IP_RATES_FILE" ]; then ipqos_single_instance || return 1; fi
     # Build telemt image if not present
     build_telemt_image || {
         log_error "无法构建 telemt 镜像"
@@ -9494,6 +9834,10 @@ run_proxy_container() {
 
     # Generate config
     generate_telemt_config || { log_error "配置生成失败，已中止容器启动"; return 1; }
+
+    if ipqos_required; then
+        ipqos_preflight "$CONFIG_DIR" "$(get_docker_image)" || return 1
+    fi
 
     # Check port availability
     if ! is_port_available "$PROXY_PORT"; then
@@ -9588,6 +9932,7 @@ run_proxy_container() {
     sleep 2
 
     if is_proxy_running; then
+        if ipqos_required; then ipqos_wait "$(ipqos_expected)" || return 1; fi
         log_success "代理正在端口 ${PROXY_PORT} 上运行"
         traffic_tracking_setup
         geoblock_reapply_all
@@ -9701,7 +10046,7 @@ start_proxy_container() {
 
     # Always recreate container to ensure settings (port, memory, cpus) are current
     docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
-    run_proxy_container
+    run_proxy_container || return 1
     # Also start secondary instances
     _start_all_instances 2>/dev/null
     apply_firewall_rules 2>/dev/null || true
@@ -9747,6 +10092,17 @@ _instance_container_running() {
 # Hot-reload: rewrite config.toml and let the engine pick it up (no restart, no dropped connections)
 # Use this for secret/limit changes. Falls back to restart if container is not running.
 reload_proxy_config() {
+    ipqos_locked _reload_proxy_locked
+}
+
+_reload_proxy_locked() {
+    if [ -s "$IP_RATES_FILE" ]; then
+        ipqos_single_instance || return 1
+        if [ -n "${SECRETS_REV:-}" ] && [ "$(cksum < "$SECRETS_FILE")" != "$SECRETS_REV" ]; then
+            log_error "密钥配置已变化，请重新载入"
+            return 1
+        fi
+    fi
     generate_telemt_config || { log_error "配置生成失败"; return 1; }
 
     # Flush traffic counters to disk before reload (in case SIGHUP triggers a restart)
@@ -9782,7 +10138,7 @@ reload_proxy_config() {
         PROXY_METRICS_PORT="$_orig_mport"
     fi
 
-    speed_limit_apply 2>/dev/null || true
+    if ! ipqos_required; then speed_limit_apply 2>/dev/null || true; fi
 
     # Verify the running engine can actually see the bytes we wrote. Without this a
     # detached mount shows up as a silent no-op: secrets that were removed keep
@@ -9807,6 +10163,9 @@ reload_proxy_config() {
         return $?
     fi
 
+    if ipqos_required && is_proxy_running; then
+        [ "$_reload_ok" = true ] && ipqos_wait "$(ipqos_expected)" || return 1
+    fi
     [ "$_reload_ok" = "true" ] && log_info "配置已热重载，无需重启"
     return 0
 }
@@ -10525,6 +10884,7 @@ self_update() {
     # Telemt engine update — pull image matching the script's pinned version
     echo ""
     local _expected_ver="${TELEMT_MIN_VERSION}-${TELEMT_COMMIT}"
+    if ipqos_required; then _expected_ver+="-ipqos1"; fi
     local _current_ver
     _current_ver=$(get_telemt_version)
     if [ "$_current_ver" = "$_expected_ver" ]; then
@@ -17147,7 +17507,7 @@ run_installer() {
     mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$STATS_DIR" "$BACKUP_DIR"
     chmod 700 "$CONFIG_DIR" "$INSTALL_DIR"
     save_settings
-    save_secrets
+    save_secrets || return 1
 
     # Copy script to install dir
     local script_source="${BASH_SOURCE[0]}"
@@ -17521,11 +17881,17 @@ instance_add() {
         return 1
     fi
 
+    ipqos_locked _instance_add_locked "$port" "$mport" "$label"
+}
+
+_instance_add_locked() {
+    local port="$1" mport="$2" label="$3"
+    [ ! -s "$IP_RATES_FILE" ] || { log_error "已配置密钥单 IP 限速，请使用端口池或先取消限速"; return 1; }
     INSTANCE_PORTS+=("$port")
     INSTANCE_METRICS_PORTS+=("$mport")
     INSTANCE_ENABLED+=("true")
     INSTANCE_LABELS+=("$label")
-    save_instances
+    save_instances || return 1
 
     # Generate config for this instance
     local inst_config="${CONFIG_DIR}/config-${port}.toml"
@@ -17695,7 +18061,10 @@ restore_backup() {
     create_backup &>/dev/null
 
     # Extract
-    tar xzf "$backup_file" -C "$INSTALL_DIR" --exclude='backup_meta.txt' 2>/dev/null
+    tar xzf "$backup_file" -C "$INSTALL_DIR" --exclude='backup_meta.txt' 2>/dev/null || return 1
+    if tar tzf "$backup_file" | grep -Fx secrets.conf >/dev/null && ! tar tzf "$backup_file" | grep -Fx secret_ip_limits.conf >/dev/null; then
+        rm -f "$IP_RATES_FILE"
+    fi
     chmod 600 "${SECRETS_FILE}" 2>/dev/null
 
     log_success "已从备份恢复：${backup_file}"
@@ -17746,6 +18115,7 @@ show_cli_help() {
     secret disable <label>  禁用密钥
     secret limits [label]   显示用户限制
     secret setlimit <label> conns|ips|quota|expires <value> [--no-restart]  设置单项限制
+    secret speed [label [Mbps]]   查看或设置密钥单 IP 限速（0 取消）
     secret setlimits <label> <conns> <ips> <quota> [expires] [--no-restart]  同时设置全部限制
     secret rename <old> <new>     重命名密钥
     secret clone <src> <new>      克隆密钥及其全部限制
@@ -18263,10 +18633,11 @@ cli_main() {
 
         secret)
             load_settings
-            load_secrets
+            load_secrets || return 1
             local subcmd="${1:-list}"
             shift 2>/dev/null || true
             case "$subcmd" in
+                speed) secret_speed "$@" ;;
                 add)
                     check_root
                     local _no_restart="false" _add_label="" _add_secret="" _add_template=""
@@ -18657,7 +19028,7 @@ cli_main() {
                             for _ri in "${!SECRETS_LABELS[@]}"; do
                                 SECRETS_KEYS[$_ri]=$(generate_secret)
                             done
-                            save_secrets
+                            save_secrets || return 1
                             log_success "所有密钥均已轮换，请向用户分享新链接"
                         fi
                         if is_proxy_running; then
@@ -19790,6 +20161,7 @@ cli_main() {
                     echo -e "  ${DIM}固定版本：${NC}提交 ${TELEMT_COMMIT}"
                     echo ""
                     local _expected="${TELEMT_MIN_VERSION}-${TELEMT_COMMIT}"
+                    if ipqos_required; then _expected+="-ipqos1"; fi
                     local _current; _current=$(get_telemt_version)
                     if [ "$_current" = "$_expected" ]; then
                         log_success "引擎已是最新版本"
@@ -20194,6 +20566,7 @@ show_qos_menu() {
     while true; do
         clear_screen
         draw_header "QOS 带宽与配额管理"
+        ipqos_read || return 1
         echo ""
         load_settings
         local qos_status="${YELLOW}已禁用${NC}"
@@ -20203,17 +20576,19 @@ show_qos_menu() {
             happy_status="${CYAN}${HAPPY_HOURS_WINDOW}${NC}（$([ $(check_in_happy_hours "${HAPPY_HOURS_WINDOW}" >/dev/null 2>&1; echo $?) -eq 0 ] && echo "${GREEN}当前生效${NC}" || echo "未生效")）"
         fi
 
-        echo -e "  ${DIM}[1]${NC} 单 IP 带宽整形（QoS）：${qos_status}"
+        echo -e "  ${DIM}[1]${NC} 全局单 IP 带宽整形（QoS）：${qos_status}"
         echo -e "  ${DIM}[2]${NC} 非高峰优惠时段：${happy_status}"
         echo -e "  ${DIM}[3]${NC} 运行带宽突增与滥用监测"
         echo -e "  ${DIM}[4]${NC} 发送到期提醒"
         echo -e "  ${DIM}[5]${NC} 分层令牌桶（HTB）QoS 限速"
+        echo -e "  ${DIM}[6]${NC} 密钥单 IP 限速（已配置 ${#IP_RATES[@]} 个密钥）"
         echo -e "  ${DIM}[0]${NC} 返回"
         echo ""
 
         local choice
         choice=$(read_choice "选项" "0")
         case "$choice" in
+            6) show_secret_speed_menu || true; press_any_key ;;
             1)
                 echo ""
                 echo -en "  ${BOLD}输入单 IP 限速（Mbps，0 表示禁用）：${NC} "
@@ -21579,7 +21954,7 @@ show_settings_menu() {
                         for _ri in "${!SECRETS_LABELS[@]}"; do
                             SECRETS_KEYS[$_ri]=$(generate_secret)
                         done
-                        save_secrets
+                        save_secrets || return 1
                     log_success "所有密钥均已轮换，请向用户分享新链接"
                     fi
                     if is_proxy_running; then
@@ -21943,6 +22318,7 @@ show_engine_menu() {
         echo -e "  ${BOLD}固定版本：${NC}提交 ${TELEMT_COMMIT}"
         echo ""
         local _expected="${TELEMT_MIN_VERSION}-${TELEMT_COMMIT}"
+        if ipqos_required; then _expected+="-ipqos1"; fi
         local _current; _current=$(get_telemt_version)
         if [ "$_current" = "$_expected" ]; then
             echo -e "  ${GREEN}${SYM_OK} 引擎已是最新版本${NC}"

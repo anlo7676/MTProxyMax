@@ -267,16 +267,34 @@ mtproxymax ban list
 
 ### 带宽整形与速度限制
 
+在「QoS 带宽与配额管理」选择 **[6] 密钥单 IP 限速**，或使用以下命令。参数为整数 Mbps，范围为 `0–10000`。上传和下载各自执行该上限，`0` 取消该密钥的限制。
+
 ```bash
-mtproxymax qos 20
-mtproxymax qos status
-mtproxymax qos off
-mtproxymax speed-limit set alice 10mbit
-mtproxymax speed-limit list
-mtproxymax speed-limit remove alice
+mtproxymax secret speed           # 查看全部密钥的配置
+mtproxymax secret speed alice     # 查看单个密钥
+mtproxymax secret speed alice 5   # 每个 IP 上行、下行各 5 Mbps
+mtproxymax secret speed bob 20
+mtproxymax secret speed alice 0   # 取消 alice 的单 IP 限速
 ```
 
-QoS 使用 Linux `tc` 对用户或 IP 应用带宽限制。配置优惠时段后，可以在指定时段暂停配额计费。
+同一密钥下，同一来源 IP 的所有连接共享速率。两个不同 IP 使用 alice 时各有 5 Mbps，同一 IP 同时使用 bob 时，bob 另有 20 Mbps。计量对象是引擎转发的数据，短时突发和网络协议开销会影响网卡瞬时读数。共享公网出口的设备会被视作同一个 IP。经负载均衡转发时，需确保引擎能从可信上游获取客户端地址。
+
+首次设置会准备并预检带有 `-ipqos1` 标识的 Telemt 增强镜像，运行中的容器会短暂重启。预构建镜像不可用时，脚本会校验补丁并在本机通过 Docker 编译，需要额外的时间、内存和磁盘空间。后续修改通过热重载生效，脚本核对引擎返回的限速表后确认成功。取消全部规则后保留增强引擎。代理停止时仅保存配置，下次启动时生效。
+
+配置保存在 `/opt/mtproxymax/secret_ip_limits.conf`，随整机配置备份和迁移。支持单实例、转发到同一实例的端口池和端口跳跃。独立副实例与此功能互斥，多台服务器分别计速。已配置的全局单 IP 规则或 HTB 规则仍会叠加，设置密钥限速不会自动关闭这些规则。
+
+原有的全局单 IP 规则和按端口或全局生效的 HTB 规则可单独管理。
+
+```bash
+mtproxymax qos set 20
+mtproxymax qos status
+mtproxymax qos off
+mtproxymax speed-limit set 443 10000 10000
+mtproxymax speed-limit list
+mtproxymax speed-limit remove 443
+```
+
+配置优惠时段后，可以在指定时段暂停配额计费。
 
 ### 备份、恢复与迁移
 

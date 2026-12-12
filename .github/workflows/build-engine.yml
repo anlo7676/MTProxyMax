@@ -11,6 +11,10 @@ on:
         description: 'Version tag (e.g. 3.5.17-66708d2)'
         required: true
         default: '3.5.17-66708d2'
+      ipqos:
+        description: 'Build the per-secret per-IP engine with a separate -ipqos1 tag'
+        type: boolean
+        default: true
 
 concurrency:
   group: build-telemt-engine-${{ github.ref }}
@@ -28,6 +32,10 @@ jobs:
       packages: write
 
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
       - name: Set up QEMU (for ARM builds)
         uses: docker/setup-qemu-action@v3
 
@@ -42,7 +50,23 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create Dockerfile
+        env:
+          IPQOS: ${{ inputs.ipqos }}
+          COMMIT: ${{ inputs.telemt_commit }}
+          VERSION: ${{ inputs.version_tag }}
         run: |
+          if [[ "$IPQOS" == true ]]; then
+            test "$COMMIT" = 66708d2
+            test "$VERSION" = 3.5.17-66708d2
+            COMMIT=66708d2866f3f3a4541c4fa67984d408e71a8af4
+            VERSION="$VERSION-ipqos1"
+            sha=$(sed -n 's/^IPQOS_PATCH_SHA="\([0-9a-f]*\)"$/\1/p' mtproxymax.sh)
+            echo "$sha  patches/telemt-user-ip-limit.patch" | sha256sum -c -
+          else
+            [[ "$VERSION" != *ipqos* ]]
+          fi
+          echo "ENGINE_COMMIT=$COMMIT" >> "$GITHUB_ENV"
+          echo "ENGINE_VERSION=$VERSION" >> "$GITHUB_ENV"
           cat > Dockerfile <<'DEOF'
           FROM rust:1-bookworm AS builder
           ARG TELEMT_REPO=telemt/telemt
@@ -61,6 +85,10 @@ jobs:
           ENTRYPOINT ["telemt"]
           DEOF
           sed -i 's/^          //' Dockerfile
+          if [[ "$IPQOS" == true ]]; then
+            sed -i '/^ENV CARGO/i COPY patches/telemt-user-ip-limit.patch /tmp/ipqos.patch\nRUN git apply --check /tmp/ipqos.patch \&\& git apply /tmp/ipqos.patch' Dockerfile
+            echo 'ENV MTPM_IPQOS=1' >> Dockerfile
+          fi
 
       - name: Lowercase owner
         id: owner
@@ -73,9 +101,9 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           build-args: |
-            TELEMT_COMMIT=${{ github.event.inputs.telemt_commit }}
+            TELEMT_COMMIT=${{ env.ENGINE_COMMIT }}
           tags: |
-            ${{ env.REGISTRY }}/${{ steps.owner.outputs.name }}/${{ env.IMAGE_NAME }}:${{ github.event.inputs.version_tag }}
-            ${{ env.REGISTRY }}/${{ steps.owner.outputs.name }}/${{ env.IMAGE_NAME }}:latest
+            ${{ env.REGISTRY }}/${{ steps.owner.outputs.name }}/${{ env.IMAGE_NAME }}:${{ env.ENGINE_VERSION }}
+            ${{ env.REGISTRY }}/${{ steps.owner.outputs.name }}/${{ env.IMAGE_NAME }}:${{ inputs.ipqos && 'ipqos-latest' || 'latest' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
