@@ -64,3 +64,19 @@ grep -q -- '--hashlimit-above 2500000b/s' "$INSTALL_DIR/iptables"
 run_chaos_test latency
 grep -q '4d51: netem delay 100ms 20ms' "$INSTALL_DIR/tc"
 echo '  PASS global QoS reports failed rules and latency uses a distinct handle'
+(
+    printf '%s\n' 'mock0 yes' 'all 1 matchall' > "$INSTALL_DIR/.mtpm-htb"
+    printf '%s\n' 'qdisc htb 4d50: root' 'qdisc ingress ffff: parent ffff:fff1' > "$INSTALL_DIR/queues"
+    tc() {
+        echo "$*" >> "$INSTALL_DIR/shared-tc"
+        case "$*" in
+            'qdisc show dev mock0') cat "$INSTALL_DIR/queues" ;;
+            'filter show dev mock0 parent ffff:') echo 'filter protocol ip pref 42 flower' ;;
+            'qdisc del dev mock0 ingress') return 1 ;;
+        esac
+    }
+    speed_limit_clear
+    grep -q 'filter del .*pref 1 handle 0x4d50 matchall' "$INSTALL_DIR/shared-tc"
+    if grep -q 'qdisc del dev mock0 ingress' "$INSTALL_DIR/shared-tc"; then exit 1; fi
+)
+echo '  PASS unrelated ingress filters survive HTB cleanup'

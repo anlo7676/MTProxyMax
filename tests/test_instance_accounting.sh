@@ -63,6 +63,26 @@ awk '/^# Main loop/{exit} {print}' "$INSTALL_DIR/mtproxymax-telegram.sh" > "$INS
 if grep -q '9092/metrics' "$INSTALL_DIR/requests"; then exit 1; fi
 echo '  PASS manager, daemon and resets track instance restarts, disabled and missing sources'
 (
+    _managed_state() { echo running; }
+    _confirm_stopped() { :; }
+    docker() { [ "$1" != container ]; }
+    engine_preflight() { :; }
+    engine_wait_ready() { :; }
+    _launch_instance_container() { :; }
+    generate_telemt_config() { echo config > "$1"; }
+    mkdir -p "$CONFIG_DIR"
+    echo '8443|9091|true|extra' > "$INSTANCES_FILE"
+    load_instances
+    _remove_one_instance 8443 0
+    load_instances
+    _install_one_instance 8443 9091 extra
+    before=$(awk -F'|' '$1=="alice" {print $2}' "$STATS_DIR/user_traffic")
+    other=500
+    flush_traffic_to_disk
+    grep -q "^alice|$((before + 500))|" "$STATS_DIR/user_traffic"
+)
+echo '  PASS replacing an instance on the same port starts a new counter generation'
+(
     rm "$INSTANCES_FILE" "$STATS_DIR/instance_counters" "$STATS_DIR/global_user_snapshot" "$STATS_DIR/user_traffic_snapshot"
     echo '900|100' > "$STATS_DIR/cumulative_traffic"
     echo '90|3' > "$STATS_DIR/global_traffic_snapshot"

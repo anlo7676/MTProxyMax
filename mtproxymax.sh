@@ -1275,9 +1275,19 @@ _engine_install() {
     fi
     if $perform_preflight; then engine_preflight "$work/candidate" "$ENGINE_CANDIDATE" || return 1; fi
     _engine_stage_instances || return 1
+    _traffic_locked _engine_switch
+}
+
+_engine_switch() {
     # Replacement may stop secondary listeners before replacing the primary.
     if $running && [ "${traffic_prepared:-false}" != true ] && [ "${restoring_traffic:-false}" != true ] && [ ! -e "$STATS_DIR/.restore_pending" ]; then
-        flush_traffic_to_disk || log_warn "引擎切换前未能保存流量计数"
+        if ! flush_traffic_to_disk; then
+            if [ -s "$STATS_DIR/.deferred_removals" ]; then
+                log_error "延迟移除的密钥尚未结算，已取消切换"
+                return 1
+            fi
+            log_warn "引擎切换前未能保存流量计数"
+        fi
     fi
     if [ "$mode" = restart ] || [ "${restoring_instances:-false}" = true ] ||
        [ "${#IP_RATES[@]}" -gt 0 ] || [ "${#targets[@]}" -gt 0 ]; then
@@ -1311,9 +1321,12 @@ _engine_install() {
         _engine_reload_one "$CONTAINER_NAME" "$PROXY_PORT" "$CONFIG_DIR/config.toml" "$expected" || return 1
     fi
     if $perform_preflight; then mv -f "$IPQOS_MARKER" "$INSTALL_DIR/.telemt_version" || return 1; fi
-    # Only a verified replacement starts a fresh generation of byte counters.
-    if $launch && $replace && [ -e "$STATS_DIR/.restore_pending" ]; then
-        rm -f "$STATS_DIR/.restore_pending" || return 1
+    if $launch; then
+        if $replace && [ -d "$STATS_DIR" ]; then
+            _fresh_engine_counters || return 1
+        elif ! $replace && [ -s "$STATS_DIR/.deferred_removals" ]; then
+            _fresh_engine_counters deferred || return 1
+        fi
     fi
     trap - INT TERM HUP
     for cname in "${renamed_instances[@]}"; do
@@ -1330,6 +1343,38 @@ _engine_install() {
         log_info "已验证本次热重载的配置编号和限速表"
     fi
 }
+
+# A confirmed container replacement starts at zero even if its first sample
+# exceeds the old reading. Preserve both cumulative ledgers.
+_fresh_engine_counters() (
+    umask 077
+    local dir="$STATS_DIR" tmp f mode="${1:-replace}"
+    local -a files=(user_traffic_snapshot global_user_snapshot instance_counters .traffic_reset_pending)
+    if [ "$mode" = replace ]; then files+=(global_traffic_snapshot); fi
+    tmp=$(mktemp -d "$dir/.generation.XXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    for f in "${files[@]}" .deferred_removals .restore_pending; do
+        [ ! -f "$dir/$f" ] || cp -p "$dir/$f" "$tmp/$f.old" || return 1
+    done
+    for f in "${files[@]}"; do
+        if [ "$mode" = deferred ] && [ -f "$dir/$f" ]; then
+            # Reused labels keep the last raw reading of the old identity.
+            # Absent labels must not leave a baseline for a later account.
+            awk -F'|' '
+                FILENAME==ARGV[1] { retired[":" $1]=1; next }
+                FILENAME==ARGV[2] { delete retired[":" $1]; next }
+                !((":" $1) in retired)
+            ' "$dir/.deferred_removals" "$SECRETS_FILE" "$dir/$f" > "$tmp/$f" || return 1
+        else
+            : > "$tmp/$f" || return 1
+        fi
+    done
+    if [ "$mode" = replace ]; then echo '0|0' > "$tmp/global_traffic_snapshot" || return 1; fi
+    echo flush > "$tmp/.traffic_reset_pending" || return 1
+    files+=(.deferred_removals)
+    if [ "$mode" = replace ]; then files+=(.restore_pending); fi
+    _publish_traffic
+)
 
 # Rollback gets a new request ID so a delayed receipt cannot pass verification.
 _engine_restore_hot() {
@@ -2569,7 +2614,7 @@ _load_all_cumulative_user_stats() {
             local di=$((_li - si)) doo=$((_lo - so))
             [ "$di" -lt 0 ] 2>/dev/null && di=$_li
             [ "$doo" -lt 0 ] 2>/dev/null && doo=$_lo
-            if $paused; then di=0; doo=0; fi
+            if $paused || _deferred_user "$_l"; then di=0; doo=0; fi
             _batch_cum_in["$_l"]=$(( ${_saved_in["$_l"]:-0} + di ))
             _batch_cum_out["$_l"]=$(( ${_saved_out["$_l"]:-0} + doo ))
             _batch_cum_conns["$_l"]=${_lc:-0}
@@ -2703,6 +2748,11 @@ _complete_byte_metrics() {
             for(k in tx) printf "telemt_user_octets_to_client_total{user=\"%s\"} %s\n",substr(k,2),tx[k]
         }
     ' "$SECRETS_FILE" "$snap" - <<< "$1"
+}
+
+_deferred_user() {
+    local pending="$INSTALL_DIR/relay_stats/.deferred_removals"
+    [ -s "$pending" ] && grep -Fxq -- "$1" "$pending"
 }
 
 _quota_paused() {
@@ -2879,7 +2929,7 @@ _flush_traffic_locked() {
             local di=$((ui - si)) doo=$((uo - so))
             [ "$di" -lt 0 ] 2>/dev/null && di=$ui
             [ "$doo" -lt 0 ] 2>/dev/null && doo=$uo
-            if [ "$in_happy" != "true" ]; then
+            if [ "$in_happy" != "true" ] && ! _deferred_user "$label"; then
                 _fu_cum_in["$label"]=$(( ${_fu_cum_in["$label"]:-0} + di ))
                 _fu_cum_out["$label"]=$(( ${_fu_cum_out["$label"]:-0} + doo ))
             fi
@@ -2940,17 +2990,20 @@ _publish_traffic() {
     local f old
     local -a changed=()
     for f in "${files[@]}"; do
-        if [ -d "$dir/$f" ] || ! mv "$tmp/$f" "$dir/$f"; then
-            for old in "${changed[@]}"; do
-                if [ -f "$tmp/$old.old" ]; then
-                    mv "$tmp/$old.old" "$dir/$old" || { trap - EXIT; echo "traffic recovery required: $tmp" >&2; }
-                else
-                    rm -f "$dir/$old" || return 1
-                fi
-            done
-            return 1
+        if [ ! -e "$tmp/$f" ] && [[ "$f" = .deferred_removals || "$f" = .restore_pending ]]; then
+            if rm -f "$dir/$f"; then changed+=("$f"); continue; fi
+        elif [ ! -d "$dir/$f" ] && mv "$tmp/$f" "$dir/$f"; then
+            changed+=("$f")
+            continue
         fi
-        changed+=("$f")
+        for old in "${changed[@]}"; do
+            if [ -f "$tmp/$old.old" ]; then
+                mv "$tmp/$old.old" "$dir/$old" || { trap - EXIT; echo "traffic recovery required: $tmp" >&2; }
+            else
+                rm -f "$dir/$old" || return 1
+            fi
+        done
+        return 1
     done
 }
 
@@ -3068,6 +3121,7 @@ secret_remove() {
 
 _secret_remove_locked() {
     local label="$1"
+    local no_restart="${3:-false}"
     if [ "${2:-false}" != true ] && [ -t 0 ]; then
         echo -e "  ${YELLOW}是否移除密钥 '${label}'？使用此密钥的用户将断开连接。${NC}"
         echo -en "  ${BOLD}请输入 'yes' 确认：${NC} "
@@ -3076,7 +3130,7 @@ _secret_remove_locked() {
         [ "$confirm" = yes ] || { log_info "操作已取消"; return 0; }
     fi
     _secret_remove_entry "$label" || return 1
-    _secret_commit "${3:-false}" || return 1
+    _secret_commit "$no_restart" || return 1
     log_success "密钥 '${label}' 已移除"
     audit_log "secret remove ${label}" || true
 }
@@ -3098,11 +3152,7 @@ _secret_remove_entry() {
         return 1
     fi
 
-    # Prevent removing the last secret
-    if [ ${#SECRETS_LABELS[@]} -le 1 ]; then
-        log_error "不能移除最后一个密钥——代理至少需要保留一个密钥"
-        return 1
-    fi
+    _require_enabled_except "$idx" || return 2
 
     # Remove from arrays (rebuild without the index)
     local -a new_labels=() new_keys=() new_created=() new_enabled=()
@@ -3130,7 +3180,12 @@ _secret_remove_entry() {
     SECRETS_EXPIRES=("${new_expires[@]}")
     SECRETS_NOTES=("${new_notes[@]}")
     SECRETS_AD_TAGS=("${new_adtags[@]}")
-    _move_account_state "$label" || return 2
+    if [ "${no_restart:-false}" = true ] && [ "${traffic_prepared:-false}" = true ]; then
+        (umask 077; printf '%s\n' "$label" >> "$STATS_DIR/.deferred_removals") || return 2
+        _move_account_state "$label" defer || return 2
+    else
+        _move_account_state "$label" || return 2
+    fi
 }
 
 # Batch add multiple secrets (single restart)
@@ -3378,7 +3433,26 @@ _secret_rotate_locked() {
     return 0
 }
 
-# Enable/disable a secret
+# The on-disk enabled flags still describe the engine until save_secrets.
+_settle_enabled_traffic() {
+    local state
+    command -v docker >/dev/null 2>&1 || return 0
+    state=$(_managed_state "$CONTAINER_NAME") || return 1
+    if [ "$state" = running ]; then
+        flush_traffic_to_disk || { log_error "无法结算账户变更前的流量"; return 1; }
+        traffic_prepared=true
+    fi
+}
+
+_require_enabled_except() {
+    local i
+    for i in "${!SECRETS_ENABLED[@]}"; do
+        if [ "$i" != "$1" ] && [ "${SECRETS_ENABLED[$i]}" = true ]; then return 0; fi
+    done
+    log_error "请至少保留一个已启用的密钥"
+    return 1
+}
+
 secret_toggle() {
     ipqos_locked _secret_change_locked _secret_toggle_locked "$@"
 }
@@ -3416,18 +3490,9 @@ _secret_toggle_locked() {
         *) log_error "无效操作：$action"; return 1 ;;
     esac
 
-    # Prevent disabling the last active secret
     if $_will_disable; then
-        local _en_count=0
-        for i in "${!SECRETS_ENABLED[@]}"; do
-            [ "${SECRETS_ENABLED[$i]}" = "true" ] && _en_count=$((_en_count + 1))
-        done
-        if [ "$_en_count" -eq 0 ]; then
-            # Revert — restore original state
-            SECRETS_ENABLED[$idx]="true"
-            log_error "无法禁用最后一个已启用的密钥，代理至少需要一个可用密钥"
-            return 1
-        fi
+        _require_enabled_except "$idx" || return 1
+        _settle_enabled_traffic || return 1
     fi
 
     _set_quota_suspension "$label" "${3:-manual}" "${SECRETS_CREATED[$idx]}" || return 1
@@ -3934,6 +3999,9 @@ _move_account_state() {
         local discard=0
         case "${file##*/}" in
             user_traffic_snapshot|global_user_snapshot|instance_counters)
+                # The old engine is still exporting this label. Keep its raw
+                # baselines until the next successful configuration switch.
+                [ "${2:-}" != defer ] || continue
                 if ${traffic_prepared:-false}; then discard=1; fi ;;
         esac
         if ! awk -F'|' -v map="$changes" -v discard="$discard" '
@@ -4016,13 +4084,13 @@ _secret_change_locked() {
     # Keep the same lock order as restore. A daemon flush must never see
     # the new label with the old counters, even during a failed reload.
     local -a account_files=() files=("$SECRETS_FILE" "$IP_RATES_FILE")
-    local identity_edit=false traffic_prepared=false state
+    local identity_edit=false traffic_prepared=false
     case "$action" in
         _secret_rename*_locked|_secret_remove*_locked|_secret_purge_disabled_locked|_secret_archive_locked|_secret_unarchive_locked)
             identity_edit=true ;;
     esac
     case "$action" in
-        _secret_rename*_locked|_secret_remove*_locked|_secret_purge_disabled_locked|_secret_archive_locked|_secret_unarchive_locked|_monthly_reset_locked|_manual_reset_locked|_voucher_redeem_locked|_secret_reenable_locked)
+        _secret_rename*_locked|_secret_remove*_locked|_secret_purge_disabled_locked|_secret_archive_locked|_secret_unarchive_locked|_monthly_reset_locked|_manual_reset_locked|_voucher_redeem_locked|_secret_reenable_locked|_secret_toggle_locked|_secret_disable_expired_locked)
             if [ "${_traffic_lock_held:-}" != true ]; then
                 _traffic_locked _secret_change_locked "$action" "$@"
                 return $?
@@ -4036,14 +4104,14 @@ _secret_change_locked() {
                     "$INSTALL_DIR/pools.conf" "$VOUCHERS_FILE")
             fi
             files+=("${account_files[@]}" "$STATS_DIR/cumulative_traffic"
-                "$STATS_DIR/global_traffic_snapshot" "$STATS_DIR/.traffic_reset_pending")
+                "$STATS_DIR/global_traffic_snapshot" "$STATS_DIR/.traffic_reset_pending" "$STATS_DIR/.deferred_removals")
             ;;
     esac
     case "$action" in
         _monthly_reset_locked) files+=("$_QUOTA_RESET_LOG") ;;
         _voucher_redeem_locked) files+=("$VOUCHERS_FILE") ;;
         _provision_locked) files+=("$_QUOTA_RESET_FILE" "$_QUOTA_RESET_LOG") ;;
-        _secret_toggle_locked|_secret_rotate_locked|_secret_disable_expired_locked|_secret_extend_locked|_secret_bulk_extend_locked)
+        _secret_rotate_locked|_secret_extend_locked|_secret_bulk_extend_locked)
             files+=("$STATS_DIR/.quota_disabled") ;;
     esac
     load_secrets || return 1
@@ -4051,13 +4119,7 @@ _secret_change_locked() {
     _snapshot_files "$snapshot" "${files[@]}" || { rm -rf "$snapshot"; return 1; }
     if $identity_edit; then
         # Sample the old database against the old engine exactly once.
-        if command -v docker >/dev/null 2>&1; then
-            state=$(_managed_state "$CONTAINER_NAME") || rc=1
-            if [ "$state" = running ]; then
-                flush_traffic_to_disk || { log_error "无法保存账户变更前的流量，已取消变更"; rc=1; }
-                traffic_prepared=true
-            fi
-        fi
+        _settle_enabled_traffic || rc=1
     fi
     if [ "$rc" = 0 ]; then "$action" "$@" || rc=$?; fi
     if [ "$rc" != 0 ]; then
@@ -4355,6 +4417,10 @@ _secret_disable_expired_locked() {
         [ "$exp_epoch" -le 0 ] && continue
 
         if [ "$exp_epoch" -le "$now_epoch" ]; then
+            if ! _require_enabled_except "$i"; then
+                log_warn "密钥 ${SECRETS_LABELS[$i]} 已到期，请添加有效密钥"
+                continue
+            fi
             _set_quota_suspension "${SECRETS_LABELS[$i]}" expiry "${SECRETS_CREATED[$i]}" || return 1
             SECRETS_ENABLED[$i]="false"
             disabled=$((disabled + 1))
@@ -4364,6 +4430,7 @@ _secret_disable_expired_locked() {
     done
 
     if [ "${disabled:-0}" -gt 0 ]; then
+        _settle_enabled_traffic || return 1
         save_secrets || return 1
         reload_proxy_config || return 1
         if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
@@ -4908,8 +4975,7 @@ _secret_archive_locked() {
     done
     [ "${idx:--1}" -eq -1 ] && { log_error "密钥 '${label}' 未找到"; return 1; }
 
-    # Prevent archiving the last secret
-    [ ${#SECRETS_LABELS[@]} -le 1 ] && { log_error "无法归档最后一个密钥"; return 1; }
+    _require_enabled_except "$idx" || return 1
 
     local archive_file="${INSTALL_DIR}/secrets_archive.conf"
     if [ -f "$archive_file" ] && grep -q "^${label}|" "$archive_file"; then
@@ -5320,7 +5386,7 @@ _rollback_directories() {
 # Reject malformed records before load_secrets can skip or normalize them.
 # Older backups may omit trailing optional fields.
 _validate_backup_secrets() {
-    local name key created enabled mc mi quota expires notes tag rest count=0
+    local name key created enabled mc mi quota expires notes tag rest active=false
     # Legacy databases can have distinct labels sharing the same key.
     local -A labels=()
     while IFS='|' read -r name key created enabled mc mi quota expires notes tag rest || [ -n "$name" ]; do
@@ -5335,9 +5401,9 @@ _validate_backup_secrets() {
         if [ "${expires:-0}" != 0 ]; then
             [ "$expires" != never ] && _secret_expiry "$expires" >/dev/null || return 1
         fi
-        count=$((count + 1))
+        if [ "${enabled:-true}" = true ]; then active=true; fi
     done < "$1" || return 1
-    [ "$count" -gt 0 ]
+    $active
 }
 
 # Validate the effective combination, including partial legacy archives that
@@ -5345,7 +5411,7 @@ _validate_backup_secrets() {
 _validate_restore_policy() (
     local src="$1"
     if [ -f "$src/secrets.conf" ]; then
-        _validate_backup_secrets "$src/secrets.conf" || { log_error "备份密钥库为空、损坏或包含重复记录"; return 1; }
+        _validate_backup_secrets "$src/secrets.conf" || { log_error "备份密钥库无启用记录、损坏或包含重复记录"; return 1; }
         SECRETS_FILE="$src/secrets.conf"
         IP_RATES_FILE="$src/secret_ip_limits.conf"
         INSTANCES_FILE="$src/instances.conf"
@@ -5370,27 +5436,53 @@ _restore_manager_config() {
             fi
         done
     fi
-    for dir in "${@:2}"; do
-        if [ "$dir" = "$STATS_DIR" ] && [ -d "$1/${dir##*/}" ]; then
-            _traffic_locked _restore_manager_locked "$@"
-            return $?
-        fi
+    _traffic_locked _restore_manager_locked "$@"
+}
+
+# Config-only restores retain local usage only for the same account.
+# Never compare a new account to counters from the old engine.
+_reconcile_profile_traffic() {
+    local src="$1" f tmp prior="$SECRETS_FILE" keep="$snapshot/keep"
+    [ -f "$prior" ] || prior=/dev/null
+    awk -F'|' '
+        FILENAME==ARGV[1] { prior[":" $1]=$2 "|" $3; next }
+        $1~/^[a-zA-Z0-9_-]+$/ && prior[":" $1]==($2 "|" $3) {print $1}
+    ' "$prior" "$src/secrets.conf" > "$keep" || return 1
+    for f in "${ledger[@]}"; do
+        [ -f "$f" ] || continue
+        [ "${f##*/}" != .traffic_reset_pending ] || continue
+        tmp=$(_mktemp "$STATS_DIR") || return 1
+        awk -F'|' 'FILENAME==ARGV[1] {keep[":" $1]=1; next} (":" $1) in keep' "$keep" "$f" > "$tmp" &&
+            mv "$tmp" "$f" || { rm -f "$tmp"; return 1; }
     done
-    _restore_manager_locked "$@"
+    (umask 077; echo flush > "$STATS_DIR/.traffic_reset_pending")
 }
 
 _restore_manager_locked() {
     local src="$1" snapshot port restoring_instances=true restoring_traffic=false failed=false
+    local traffic_prepared=false dir has_ledger=false
     shift
-    local -a swapped_dirs=()
+    local -a swapped_dirs=() ledger=()
     local -A previous_instances=()
     load_instances || return 1
     for port in "${INSTANCE_PORTS[@]}"; do previous_instances[$port]=1; done
+    for dir in "$@"; do
+        if [ "$dir" = "$STATS_DIR" ] && [ -d "$src/${dir##*/}" ]; then has_ledger=true; fi
+    done
+    if ! $has_ledger && [ -s "$src/secrets.conf" ] && [ -d "$STATS_DIR" ] &&
+       ! cmp -s "$SECRETS_FILE" "$src/secrets.conf"; then
+        if [ "${restore_files_only:-false}" != true ]; then _settle_enabled_traffic || return 1; fi
+        ledger=("$STATS_DIR/user_traffic" "$STATS_DIR/user_traffic_snapshot" "$STATS_DIR/instance_counters"
+            "$STATS_DIR/global_user_snapshot" "$STATS_DIR/.quota_disabled" "$STATS_DIR/.quota_alerts_sent"
+            "$_QUOTA_RESET_LOG" "$_AUTO_ROTATE_LOG" "$STATS_DIR/.traffic_reset_pending")
+    fi
     snapshot=$(mktemp -d "$INSTALL_DIR/.restore.XXXXXX") || return 1
-    _snapshot_files "$snapshot" "${MIGRATION_FILES[@]}" || { rm -rf "$snapshot"; return 1; }
-    if ! _restore_directories "$src" "$@" || ! _apply_manager_config "$src"; then
+    _snapshot_files "$snapshot" "${MIGRATION_FILES[@]}" "${ledger[@]}" || { rm -rf "$snapshot"; return 1; }
+    if ! _restore_directories "$src" "$@" ||
+       { [ "${#ledger[@]}" -gt 0 ] && ! _reconcile_profile_traffic "$src"; } ||
+       ! _apply_manager_config "$src"; then
         _rollback_directories || failed=true
-        _restore_files "$snapshot" "${MIGRATION_FILES[@]}" || failed=true
+        _restore_files "$snapshot" "${MIGRATION_FILES[@]}" "${ledger[@]}" || failed=true
         if $failed; then
             log_error "恢复原配置失败，已保留备份 $snapshot"
             return 1
@@ -5409,6 +5501,11 @@ _apply_manager_config() {
     for f in "${MIGRATION_FILES[@]}"; do
         base=${f##*/}
         if [ ! -f "$src/$base" ]; then
+            if [ -s "$src/secrets.conf" ] && [ -s "$src/settings.conf" ] &&
+               { [ -f "$src/SHA256SUMS" ] || [ -f "$src/.complete" ]; }; then
+                rm -f -- "$f" || return 1
+                continue
+            fi
             if [ -f "$src/.complete" ] || [ -f "$src/SHA256SUMS" ]; then
                 case "$base" in
                     templates.conf|tunings.conf|secrets_quota_reset.conf) rm -f -- "$f" || return 1 ;;
@@ -8475,11 +8572,30 @@ _pool_bytes() {
     IFS=',' read -ra members <<< "$1"
     for member in "${members[@]}"; do
         [[ "$member" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || continue
+        [ "$member" != "${2:-}" ] || continue
         [ -z "${counted[$member]:-}" ] || continue
         counted[$member]=1
         sum=$((sum + ${_batch_cum_in[$member]:-0} + ${_batch_cum_out[$member]:-0}))
     done
     echo "$sum"
+}
+
+_check_renewal_pools() {
+    local label="$1" pool limit members notes usage loaded=false
+    [ -s "$INSTALL_DIR/pools.conf" ] || return 0
+    while IFS='|' read -r pool limit members notes || [ -n "$pool" ]; do
+        [[ ",$members," == *",$label,"* && "$limit" =~ ^[1-9][0-9]*$ ]] || continue
+        if ! $loaded; then
+            _load_all_cumulative_user_stats || return 1
+            loaded=true
+        fi
+        # Renewal resets this user's usage. Other members can still exhaust the pool.
+        usage=$(_pool_bytes "$members" "$label") || return 1
+        if [ "$usage" -ge "$limit" ]; then
+            log_error "共享配额池 $pool 已耗尽，兑换码尚未核销"
+            return 1
+        fi
+    done < "$INSTALL_DIR/pools.conf"
 }
 
 _quota_notice() {
@@ -12239,6 +12355,7 @@ _voucher_redeem_locked() {
         }
     fi
 
+    _check_renewal_pools "$label" || return 1
     # Bind the voucher before publishing account changes. Both files are
     # protected by the secret lock and restored together on any failure.
     local voucher_tmp
@@ -12282,28 +12399,44 @@ load_admins() {
     [ -f "$ADMINS_FILE" ] || touch "$ADMINS_FILE" 2>/dev/null || true
 }
 
-admin_add() {
+admin_add() { ipqos_locked _admin_add_locked "$@"; }
+_admin_add_locked() {
     local tg_id="$1" role="${2:-reseller}" label="${3:-Admin}"
     [ -z "$tg_id" ] && { log_error "用法： admin add <telegram_id> [superadmin|reseller] [label]"; return 1; }
     [[ "$tg_id" =~ ^-?[0-9]+$ ]] || { log_error "Telegram ID 无效"; return 1; }
     case "$role" in superadmin|reseller) ;; *) role="reseller" ;; esac
-    load_admins
-    if grep -q "^${tg_id}|" "$ADMINS_FILE" 2>/dev/null; then
-        awk -F'|' -v i="$tg_id" -v r="$role" -v l="$label" 'BEGIN{OFS="|"} $1==i{$2=r; if(l!="" && l!="Admin") $3=l} {print}' "$ADMINS_FILE" > "${ADMINS_FILE}.tmp" && mv "${ADMINS_FILE}.tmp" "$ADMINS_FILE"
-    else
-        echo "${tg_id}|${role}|${label}|$(date -u '+%Y-%m-%d')" >> "$ADMINS_FILE"
-    fi
+    [[ "$label" != *[$'|\r\n']* ]] || { log_error "管理员标签无效"; return 1; }
+    _write_admin "$tg_id" "$role" "$label" || return 1
     log_success "管理员 ${tg_id} 已注册为 '${role}'（${label}）"
     # Keep the new admin's Telegram command menu in step with their role.
     telegram_sync_commands &>/dev/null || true
 }
 
-admin_remove() {
-    local tg_id="$1"
+_write_admin() (
+    local tmp input="$ADMINS_FILE"
+    [ -e "$input" ] || input=/dev/null
+    tmp=$(_mktemp "${ADMINS_FILE%/*}") || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    ADMIN_NAME="${3:-}" awk -F'|' -v id="$1" -v role="${2:-}" -v today="$(date -u +%F)" '
+        BEGIN { OFS="|"; name=ENVIRON["ADMIN_NAME"] }
+        (":" $1)==(":" id) {
+            if (role=="" || found++) next
+            $2=role
+            if (name!="Admin") $3=name
+        }
+        {print}
+        END {if (role!="" && !found) print id,role,name,today}
+    ' "$input" > "$tmp" && chmod 600 "$tmp" && [ ! -d "$ADMINS_FILE" ] && mv "$tmp" "$ADMINS_FILE"
+)
+
+admin_remove() { ipqos_locked _admin_remove_locked "$@"; }
+_admin_remove_locked() {
+    local tg_id="${1:-}"
     [ -z "$tg_id" ] && { log_error "用法： admin remove <telegram_id>"; return 1; }
-    load_admins
-    grep -v "^${tg_id}|" "$ADMINS_FILE" > "${ADMINS_FILE}.tmp" 2>/dev/null && mv "${ADMINS_FILE}.tmp" "$ADMINS_FILE"
-    log_success "Admin ${tg_id} removed"
+    [[ "$tg_id" =~ ^-?[0-9]+$ ]] || { log_error "Telegram ID 无效"; return 1; }
+    [ "$tg_id" != "${TELEGRAM_CHAT_ID:-}" ] || { log_error "请在 Telegram 设置中更改根管理员"; return 1; }
+    _write_admin "$tg_id" || { log_error "管理员记录删除失败"; return 1; }
+    log_success "已移除管理员 ${tg_id}"
     # Drop the revoked admin's menu so it stops offering admin commands.
     telegram_clear_commands "$tg_id" &>/dev/null || true
 }
@@ -12424,7 +12557,7 @@ save_speed_limits() (
 # reserved handle. Never guess ownership of legacy or external qdiscs.
 speed_limit_clear() { ipqos_locked _htb_clear; }
 _htb_clear() {
-    local owner="$INSTALL_DIR/.mtpm-htb" iface ingress qdiscs
+    local owner="$INSTALL_DIR/.mtpm-htb" iface ingress qdiscs proto pref kind filters
     [ -f "$owner" ] || return 0
     read -r iface ingress < "$owner" || return 1
     [[ "$iface" =~ ^[A-Za-z0-9_.:-]+$ ]] || return 1
@@ -12435,7 +12568,25 @@ _htb_clear() {
         return
     fi
     if [[ "$ingress" = yes && "$qdiscs" == *"qdisc ingress ffff:"* ]]; then
-        tc qdisc del dev "$iface" ingress || return 1
+        # A third party may have added filters since installation. Never
+        # delete a whole priority or an ingress qdisc containing other rules.
+        filters=$(tc filter show dev "$iface" parent ffff:) || return 1
+        while read -r proto pref kind; do
+            [[ "$proto" =~ ^(ip|ipv6|all)$ && "$pref" =~ ^[0-9]+$ && "$kind" =~ ^(matchall|flower)$ ]] || continue
+            [ -n "$filters" ] || break
+            if ! tc filter del dev "$iface" parent ffff: protocol "$proto" pref "$pref" handle 0x4d50 "$kind"; then
+                # An already removed filter is harmless, an unknown state is not.
+                local remaining
+                remaining=$(tc filter show dev "$iface" parent ffff: protocol "$proto" pref "$pref") || return 1
+                [ -z "$remaining" ] || return 1
+            fi
+        done < "$owner"
+        filters=$(tc filter show dev "$iface" parent ffff:) || return 1
+        if [ -z "$filters" ]; then
+            tc qdisc del dev "$iface" ingress || return 1
+        else
+            log_warn "保留含其他过滤器或旧版规则的入口队列"
+        fi
     fi
     tc qdisc del dev "$iface" root handle 4d50: || return 1
     rm -f "$owner"
@@ -12452,7 +12603,10 @@ _install_htb() {
     fi
     tc qdisc add dev "$iface" handle ffff: ingress || return 1
     if ! printf '%s yes\n' "$iface" > "$owner"; then
-        tc qdisc del dev "$iface" ingress
+        local filters
+        if filters=$(tc filter show dev "$iface" parent ffff:) && [ -z "$filters" ]; then
+            tc qdisc del dev "$iface" ingress
+        fi
         tc qdisc del dev "$iface" root handle 4d50:
         return 1
     fi
@@ -12465,8 +12619,9 @@ _install_htb() {
         tc class add dev "$iface" parent 4d50: classid 4d50:1 htb rate "${limit}kbit" || return 1
         parent=4d50:1
         tc class add dev "$iface" parent "$parent" classid 4d50:10 htb rate 1kbit ceil "${limit}kbit" || return 1
-        tc filter add dev "$iface" parent ffff: protocol all pref 1 matchall action police \
+        tc filter add dev "$iface" parent ffff: protocol all pref 1 handle 0x4d50 matchall action police \
             rate "${up}kbit" burst "$((up * 125 / 10 + 65536))" conform-exceed drop/continue || return 1
+        echo 'all 1 matchall' >> "$owner" || return 1
     done
     for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
         [ "${SPEED_LIMIT_ENABLED[$i]}" = true ] && [ "${SPEED_LIMIT_TYPES[$i]}" = port ] || continue
@@ -12483,8 +12638,9 @@ _install_htb() {
             pref=$((pref + 1))
             match=(dev "$iface" protocol "$proto" pref "$pref")
             tc filter add "${match[@]}" parent 4d50: flower ip_proto tcp src_port "$target" classid "4d50:$class" || return 1
-            tc filter add "${match[@]}" parent ffff: flower ip_proto tcp dst_port "$target" action police \
+            tc filter add "${match[@]}" parent ffff: handle 0x4d50 flower ip_proto tcp dst_port "$target" action police \
                 rate "${up}kbit" burst "$((up * 125 / 10 + 65536))" conform-exceed drop/ok || return 1
+            echo "$proto $pref flower" >> "$owner" || return 1
         done
     done
 }
@@ -12635,22 +12791,27 @@ FLEET_JSON
     # Pull metrics from configured replication slaves if any
     load_replication 2>/dev/null || true
     if [ "${REPLICATION_ENABLED:-false}" = "true" ] && [ "${#REPL_HOSTS[@]}" -gt 0 ] && [ -n "${REPLICATION_SSH_KEY_PATH:-}" ] && [ -f "${REPLICATION_SSH_KEY_PATH:-}" ]; then
-        local k _rhost _rport _ruser _rlbl
+        local k _rhost _rport _ruser cache tmp
         for k in "${!REPL_HOSTS[@]}"; do
             [ "${REPL_ENABLED[$k]:-true}" = true ] || continue
             _rhost="${REPL_HOSTS[$k]}"
             _rport="${REPL_PORTS[$k]:-22}"
             _ruser="${REPLICATION_SSH_USER:-root}"
-            _rlbl="${REPL_LABELS[$k]:-slave-$k}"
-            [[ -n "$_rhost" && "$_rlbl" != */* ]] || continue
+            cache=$(_fleet_cache "$_rhost" "$_rport") || continue
             local _remote_json
             _remote_json=$(ssh -i "$REPLICATION_SSH_KEY_PATH" -p "$_rport" -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new "${_ruser}@${_rhost}" "${INSTALL_DIR}/mtproxymax fleet collect-local" 2>/dev/null) || continue
             if [ -n "$_remote_json" ] && echo "$_remote_json" | grep -c '"hostname":' >/dev/null; then
-                echo "$_remote_json" > "${FLEET_DATA_DIR}/node-slave-${_rlbl}.json" 2>/dev/null || true
-                chmod 600 "${FLEET_DATA_DIR}/node-slave-${_rlbl}.json" 2>/dev/null || true
+                tmp=$(_mktemp "$FLEET_DATA_DIR") || continue
+                printf '%s\n' "$_remote_json" > "$tmp" && mv "$tmp" "$cache" || rm -f "$tmp"
             fi
         done
     fi
+}
+
+# A display label can be shared by several endpoints.
+_fleet_cache() {
+    [[ "$1" =~ ^[a-zA-Z0-9._-]+$ && "$2" =~ ^[0-9]+$ ]] || return 1
+    printf '%s/peer-%s-%s.json\n' "$FLEET_DATA_DIR" "$1" "$2"
 }
 
 fleet_status() {
@@ -12662,7 +12823,8 @@ fleet_status() {
     if [ "${REPLICATION_ENABLED:-false}" = true ]; then
         for k in "${!REPL_HOSTS[@]}"; do
             [ "${REPL_ENABLED[$k]}" = true ] || continue
-            current["$FLEET_DATA_DIR/node-slave-${REPL_LABELS[$k]}.json"]=1
+            j=$(_fleet_cache "${REPL_HOSTS[$k]}" "${REPL_PORTS[$k]:-22}") || continue
+            current[$j]=1
         done
     fi
     echo -e "\n  🌐 ${BOLD}全局联邦与集群仪表板（多服务器遥测）：${NC}\n"
@@ -12892,10 +13054,10 @@ _check_tg_role() {
     local cid="$1"
     [[ "$cid" =~ ^-?[0-9]+$ ]] || { echo none; return; }
     [ "$cid" = "${TELEGRAM_CHAT_ID:-}" ] && { echo "superadmin"; return; }
-    local r="" _c _role
-    [ -f "${INSTALL_DIR}/admins.conf" ] && while IFS='|' read -r _c _role _ || [ -n "$_c" ]; do
+    local r="" _c _role admins="${ADMINS_FILE:-$INSTALL_DIR/admins.conf}"
+    [ -f "$admins" ] && while IFS='|' read -r _c _role _ || [ -n "$_c" ]; do
         if [ "$_c" = "$cid" ]; then r="$_role"; break; fi
-    done < "${INSTALL_DIR}/admins.conf"
+    done < "$admins"
     echo "${r:-none}"
 }
 
@@ -13449,7 +13611,7 @@ TELEGRAM_SCRIPT
     # Share implementations without requiring the installed manager at runtime.
     # Normalize Bash's "name ()" output for consumers that extract functions.
     declare -f _normalize_byte_metrics _valid_byte_metrics _complete_byte_metrics \
-        validate_happy_hours_win check_in_happy_hours _quota_paused _traffic_metrics _merge_instance_metrics \
+        validate_happy_hours_win check_in_happy_hours _quota_paused _deferred_user _traffic_metrics _merge_instance_metrics \
         _global_sample _traffic_locked _persist_traffic _publish_traffic \
         _lock_fd _flock_supports_wait _iso_to_epoch _qr_png domain_to_hex \
         format_bytes format_human_bytes format_duration is_proxy_running \
@@ -14126,7 +14288,7 @@ _update_traffic_locked() {
         local dou=$((uo - prev_uo))
         [ "$du" -lt 0 ] 2>/dev/null && du=$ui
         [ "$dou" -lt 0 ] 2>/dev/null && dou=$uo
-        if [ "$in_happy" != true ]; then
+        if [ "$in_happy" != true ] && ! _deferred_user "$label"; then
             _cum_user_in["$label"]=$(( ${_cum_user_in["$label"]:-0} + du ))
             _cum_user_out["$label"]=$(( ${_cum_user_out["$label"]:-0} + dou ))
         fi
@@ -17648,6 +17810,25 @@ replication_list() {
     echo ""
 }
 
+# Only replicate policy inputs. Exclusions also protect local state from --delete.
+_replication_filters() {
+    local rule
+    local -a rules
+    IFS=',' read -ra rules <<< "$REPLICATION_EXCLUDE"
+    for rule in "${rules[@]}"; do
+        rule="${rule#"${rule%%[! ]*}"}"
+        [ -z "$rule" ] || sync_args+=(--exclude="$rule")
+    done
+    for rule in secrets.conf secret_ip_limits.conf secrets_tags.conf secrets_quota_reset.conf \
+        secrets_archive.conf secrets_archive_state.conf pools.conf vouchers.conf templates.conf \
+        tunings.conf upstreams.conf instances.conf speed_limits.conf calendar.conf banlist.conf \
+        geofence.conf decoy.conf failover.conf eco_mode.conf; do
+        sync_args+=(--include="/$rule")
+    done
+    sync_args+=(--exclude='*')
+    if [ "${REPLICATION_DELETE_EXTRA:-true}" = true ]; then sync_args+=(--delete); fi
+}
+
 # Generate the self-contained sync daemon script
 replication_generate_sync_script() (
     local script_path
@@ -17661,6 +17842,7 @@ replication_generate_sync_script() (
 
 SYNC_SCRIPT_EOF
     printf 'INSTALL_DIR=%q\n' "$INSTALL_DIR" >> "$script_path" || return 1
+    declare -f _replication_filters >> "$script_path" || return 1
     cat >> "$script_path" << 'SYNC_SCRIPT_EOF' || return 1
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
 REPLICATION_FILE="${INSTALL_DIR}/replication.conf"
@@ -17744,7 +17926,7 @@ log_sync() {
 }
 
 do_sync() {
-    local -a _excludes=()
+    local -a sync_args=()
     local host="$1" port="$2" label="$3"
     # Verify dependencies at runtime (may be absent on minimal images)
     if ! command -v rsync &>/dev/null; then
@@ -17759,24 +17941,9 @@ do_sync() {
     local ssh_key="${REPLICATION_SSH_KEY_PATH}"
     local ssh_opts="-i ${ssh_key} -p ${port} -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=2"
 
-    # Build rsync exclude args from comma-separated REPLICATION_EXCLUDE
-    local exclude_args=()
-    local ex
-    IFS=',' read -ra _excludes <<< "${REPLICATION_EXCLUDE}"
-    for ex in "${_excludes[@]}"; do
-        ex="${ex#"${ex%%[! ]*}"}"  # ltrim spaces
-        [ -n "$ex" ] && exclude_args+=(--exclude="${ex}")
-    done
-    # Always exclude these critical files — must never be overwritten on slave
-    exclude_args+=(--exclude="settings.conf" --exclude="replication.conf" --exclude="fleet_data" --exclude=".ssh")
-    exclude_args+=(--exclude=".secrets.*" --exclude=".backup-check.*" --exclude="*.lock" --exclude="*.lock.d" --exclude=".secret-write.d"
-        --exclude=".tg-ip-*" --exclude=".mtpm-htb*" --exclude=".mtpm-netem*" --exclude=".mtpm-qos*")
-
-    local delete_flag=""
-    [ "${REPLICATION_DELETE_EXTRA:-true}" = "true" ] && delete_flag="--delete"
-
+    _replication_filters
     local output rc
-    output=$(rsync -az ${delete_flag:+"$delete_flag"} --itemize-changes "${exclude_args[@]}" \
+    output=$(rsync -azc --itemize-changes "${sync_args[@]}" \
         --timeout=30 \
         -e "ssh ${ssh_opts}" \
         "${INSTALL_DIR}/" \
@@ -18091,14 +18258,9 @@ replication_setup_wizard() {
         echo ""
         echo -e "  ${BOLD}步骤 5：对 ${REPL_LABELS[0]} 进行试运行测试${NC}"
         echo ""
-        local exclude_args=() ex
-        IFS=',' read -ra _ex <<< "${REPLICATION_EXCLUDE}"
-        for ex in "${_ex[@]}"; do
-            ex="${ex#"${ex%%[! ]*}"}"
-            [ -n "$ex" ] && exclude_args+=(--exclude="${ex}")
-        done
-        exclude_args+=(--exclude="settings.conf" --exclude="replication.conf" --exclude="fleet_data" --exclude=".ssh")
-        rsync -az --dry-run --itemize-changes "${exclude_args[@]}" \
+        local -a sync_args=()
+        _replication_filters
+        rsync -azc --dry-run --itemize-changes "${sync_args[@]}" \
             --timeout=10 \
             -e "ssh -i ${REPLICATION_SSH_KEY_PATH} -p ${REPL_PORTS[0]} -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
             "${INSTALL_DIR}/" \
@@ -18897,13 +19059,25 @@ _instance_add_locked() {
 }
 
 # A standalone add must leave the running primary and its peers untouched.
-_install_one_instance() (
+_install_one_instance() { _traffic_locked _install_instance_locked "$@"; }
+
+# Keep the lifetime total but reset the raw baseline of this port only.
+_new_instance_generation() (
+    local db="$STATS_DIR/instance_counters" tmp
+    [ -s "$db" ] || return 0
+    tmp=$(_mktemp "$STATS_DIR") || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    awk -F'|' -v port="$1" 'BEGIN {OFS="|"} $2==port {$4=0} {print}' "$db" > "$tmp" &&
+        mv "$tmp" "$db"
+)
+
+_install_instance_locked() (
     local PROXY_PORT="$1" PROXY_METRICS_PORT="$2" cname="mtproxymax-$1"
     local file="$CONFIG_DIR/config-$1.toml" work expected=""
     local backup="$cname-rollback-$BASHPID" renamed=false
     work=$(mktemp -d "$INSTALL_DIR/.instance.XXXXXX") || return 1
     trap 'rm -rf -- "$work"' EXIT
-    _snapshot_files "$work" "$file" || return 1
+    _snapshot_files "$work" "$file" "$INSTANCES_FILE" || return 1
     generate_telemt_config "$work/config.toml" || return 1
     engine_preflight "$work" "$(get_docker_image)" || return 1
     if ipqos_required; then expected=$(ipqos_expected "$work/config.toml") || return 1; fi
@@ -18921,7 +19095,8 @@ _install_one_instance() (
     INSTANCE_LABELS+=("$3")
     if cat "$work/config.toml" > "$file" && chmod 644 "$file" &&
        _launch_instance_container "$1" && engine_wait_ready "$1" "$cname" &&
-       { [ -z "$expected" ] || ipqos_wait "$expected" "$cname"; } && save_instances; then
+       { [ -z "$expected" ] || ipqos_wait "$expected" "$cname"; } && save_instances &&
+       _new_instance_generation "$1"; then
         if $renamed; then docker rm "$backup" >/dev/null || log_warn "请检查旧容器 $backup"; fi
         return 0
     fi
@@ -18929,7 +19104,7 @@ _install_one_instance() (
         trap - EXIT
         log_error "副实例清理失败，已保留备份 $work"
     fi
-    _restore_files "$work" "$file" || trap - EXIT
+    _restore_files "$work" "$file" "$INSTANCES_FILE" || trap - EXIT
     if $renamed; then docker rename "$backup" "$cname" || log_error "请检查旧容器 $backup"; fi
     return 1
 )
@@ -18953,7 +19128,8 @@ _instance_remove_locked() {
 }
 
 # Leave the original container intact until the new list has been persisted.
-_remove_one_instance() (
+_remove_one_instance() { _traffic_locked _remove_instance_locked "$@"; }
+_remove_instance_locked() (
     local port="$1" idx="$2" cname="mtproxymax-$1" state work rc=0
     local file="$CONFIG_DIR/config-$1.toml"
     state=$(_managed_state "$cname") || return 1
