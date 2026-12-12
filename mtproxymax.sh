@@ -1592,18 +1592,168 @@ secret_speed() {
     if ! $found && [ -n "$name" ]; then log_error "密钥 '$name' 未找到"; return 1; fi
 }
 
-show_secret_speed_menu() {
-    local n value name
-    load_secrets || return 1
-    draw_header "密钥单 IP 限速（上传和下载分别计速）"
-    secret_speed || return 1
-    echo "  首次启用需要切换增强引擎，运行中的代理将短暂重启。"
-    read -r -p "  选择密钥编号（0 返回）：" n || return 0
-    [ "$n" != 0 ] || return 0
-    [[ "$n" =~ ^[1-9][0-9]{0,7}$ ]] && [ "$n" -le "${#SECRETS_LABELS[@]}" ] || { log_error "编号无效"; return 1; }
-    name="${SECRETS_LABELS[$((n-1))]}"
-    read -r -p "  $name 每个 IP 的 Mbps（0 取消限速，回车返回）：" value || return 0
-    [ -z "$value" ] || secret_speed "$name" "$value"
+# Accept a row number or an exact label. "=" disambiguates short numeric labels.
+_plan_index() {
+    local pick="$1"
+    if [[ "$pick" =~ ^[1-9][0-9]{0,7}$ ]] && (( pick <= ${#SECRETS_LABELS[@]} )); then
+        echo "$((pick - 1))"
+    else
+        _get_secret_idx "${pick#=}"
+    fi
+}
+
+# Preserve local wall-clock time and clamp Jan 31 to the last day of February.
+_plan_next_month() {
+    local year month day clock last civil epoch
+    read -r year month day clock <<< "$(date '+%Y %m %d %H:%M:%S')"
+    month=$((10#$month + 1))
+    if (( month > 12 )); then year=$((year + 1)); month=1; fi
+    last=$(_last_day_of_month "$year" "$month") || return 1
+    day=$((10#$day))
+    if (( day > last )); then day=$last; fi
+    printf -v civil '%04d-%02d-%02d %s' "$year" "$month" "$day" "$clock"
+    epoch=$(date -d "$civil" +%s 2>/dev/null) ||
+        epoch=$(date -j -f '%Y-%m-%d %H:%M:%S' "$civil" +%s 2>/dev/null) || return 1
+    _utc_from_epoch "$epoch" '+%Y-%m-%dT%H:%M:%SZ'
+}
+
+_plan_date_text() {
+    if [ "$1" = 0 ]; then echo 永不过期; return; fi
+    _local_from_epoch "$(_iso_to_epoch "$1")" '+%Y-%m-%d %H:%M:%S %Z' || echo "$1"
+}
+
+_plan_revision() {
+    printf '%s|%s|%s|%s\n' "$SECRETS_REV" "${IP_RATES[$1]:-0}" "${2:-off}" "${QOS_LIMIT_MBPS:-0}"
+}
+
+# Re-read under the secret lock after the interactive confirmation. The
+# transaction snapshot covers the account, its speed and the reset schedule.
+_apply_plan_locked() {
+    local name="$1" revision="$2" rate="$3" quota="$4" expires="$5" reset="$6" mc="$7" mi="$8"
+    local old_day idx
+    load_settings || return 1
+    old_day=$(secret_get_quota_reset_day "$name") || return 1
+    [ "$revision" = "$(_plan_revision "$name" "$old_day")" ] ||
+        { log_error "配置已变更，请重新选择密钥"; return 1; }
+    [[ "$rate" =~ ^(0|[1-9][0-9]{0,3}|10000)$ ]] || return 1
+    idx=$(_get_secret_idx "$name")
+    [ "$idx" != -1 ] || return 1
+    [ "$mc" != "${SECRETS_MAX_CONNS[$idx]:-0}" ] || mc=""
+    [ "$mi" != "${SECRETS_MAX_IPS[$idx]:-0}" ] || mi=""
+    [ "$quota" != "${SECRETS_QUOTA[$idx]:-0}" ] || quota=""
+    [ "$expires" != "${SECRETS_EXPIRES[$idx]:-0}" ] || expires=""
+    if [ -z "$mc$mi$quota$expires" ] && [ "$reset" = "${old_day:-off}" ]; then
+        [ "$rate" = "${IP_RATES[$name]:-0}" ] || secret_speed "$name" "$rate"
+        return
+    fi
+    _stage_secret_limits "$name" "$mc" "$mi" "$quota" "$expires" || return 1
+    if [ "$reset" != "${old_day:-off}" ]; then
+        _set_quota_reset_day_locked "$name" "$reset" >/dev/null || return 1
+    fi
+    local ipqos_new_label="$name" ipqos_new_rate="$rate"
+    _secret_commit false
+}
+
+show_secret_speed_menu() { show_account_plan_menu speed; }
+
+show_account_plan_menu() {
+    local mode="${1:-plan}" pick idx name revision rate quota expires reset mc mi used choice value confirm
+    local speed_text quota_text reset_text new_quota new_expiry
+    check_root || return 1
+    load_settings && load_secrets || return 1
+    if [ "${#SECRETS_LABELS[@]}" -eq 0 ]; then log_info "请先添加密钥"; return 0; fi
+    if [ "$mode" = speed ]; then
+        draw_header "单密钥限速 · 每个 IP 独立计速"
+        secret_speed || return 1
+    else
+        secret_show_limits || return 1
+    fi
+    read -r -p "  选择编号或标签（=2 指标签 2，回车或 0 返回）：" pick || return 0
+    [[ -n "$pick" && "$pick" != 0 ]] || return 0
+    idx=$(_plan_index "$pick")
+    [ "$idx" != -1 ] || { log_error "未找到该密钥"; return 1; }
+    name="${SECRETS_LABELS[$idx]}"
+    rate="${IP_RATES[$name]:-0}"
+    quota="${SECRETS_QUOTA[$idx]:-0}"
+    expires="${SECRETS_EXPIRES[$idx]:-0}"
+    reset=$(secret_get_quota_reset_day "$name") || return 1
+    reset="${reset:-off}"
+    revision=$(_plan_revision "$name" "$reset") || return 1
+    mc="${SECRETS_MAX_CONNS[$idx]:-0}"
+    mi="${SECRETS_MAX_IPS[$idx]:-0}"
+    if [ "$mode" = speed ]; then
+        read -r -p "  $name 每个 IP 的 Mbps（1–10000，0 取消，回车返回）：" value || return 0
+        [ -n "$value" ] || return 0
+        [[ "$value" =~ ^(0|[1-9][0-9]{0,3}|10000)$ ]] || { log_error "限速值无效"; return 1; }
+        rate="$value"
+    else
+        _load_all_cumulative_user_stats || return 1
+        used=$(( ${_batch_cum_in[$name]:-0} + ${_batch_cum_out[$name]:-0} ))
+    fi
+    while true; do
+        speed_text="$rate Mbps"
+        [ "$rate" != 0 ] || speed_text=不限速
+        printf '\n  %s  ·  每个 IP %s（上传、下载分别计速）\n' "$name" "$speed_text"
+        [ "${SECRETS_ENABLED[$idx]}" = true ] || log_warn "该密钥已停用，保存不会自动启用"
+        if [ "${QOS_LIMIT_MBPS:-0}" != 0 ]; then
+            log_warn "全局每 IP ${QOS_LIMIT_MBPS} Mbps 仍生效，单密钥设置不会关闭全局限速"
+        fi
+        [ ! -s "$SPEED_LIMITS_FILE" ] || log_warn "另有 HTB 配置，请检查全局及端口限速"
+        if [ "$rate" != 0 ] && ! ipqos_required; then
+            log_warn "首次启用需要切换增强引擎，代理将短暂重启"
+        fi
+        if [ "$mode" = speed ]; then break; fi
+        quota_text=不限
+        [ "$quota" = 0 ] || quota_text=$(format_bytes "$quota")
+        reset_text=关闭
+        [ "$reset" = off ] || reset_text="每月 $reset 日"
+        printf '  已用 %s / %s（保存不清零）  ·  月度重置 %s\n' "$(format_bytes "$used")" "$quota_text" "$reset_text"
+        printf '  到期 %s  ·  TCP 连接 %s  ·  IP 数 %s（0 不限）\n' "$(_plan_date_text "$expires")" "$mc" "$mi"
+        if [ "$quota" -gt 0 ] && [ "$used" -ge "$quota" ]; then log_warn "当前用量已达到新配额"; fi
+        echo "  [1] 单 IP 限速   [2] 流量配额   [3] 到期时间   [4] 月度重置"
+        echo "  [5] TCP 连接数   [6] IP 数量    [m] 单月不限速套餐（关闭月度重置）"
+        echo "  [s] 保存         [0] 放弃修改"
+        read -r -p "  选择要修改的项目：" choice || return 0
+        case "$choice" in
+            0|q|Q|"") return 0 ;;
+            s|S) break ;;
+            1) read -r -p "  每个 IP 的 Mbps（0 取消）：" value || return 0
+               [ -n "$value" ] || continue
+               [[ "$value" =~ ^(0|[1-9][0-9]{0,3}|10000)$ ]] || { log_error "请输入 0–10000"; continue; }
+               rate="$value" ;;
+            2|m|M)
+                read -r -p "  流量配额（如 500G，纯数字按 G，0 不限，回车返回）：" value || return 0
+                [ -n "$value" ] || continue
+                if [[ "$value" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then value+=G; fi
+                new_quota=$(parse_human_bytes "$value") && [[ "$new_quota" =~ ^[0-9]{1,18}$ ]] ||
+                    { log_error "配额无效"; continue; }
+                if [ "$choice" != 2 ]; then
+                    new_expiry=$(_plan_next_month) || { log_error "无法计算到期日期"; continue; }
+                    expires="$new_expiry"; reset=off; rate=0
+                fi
+                quota="$new_quota" ;;
+            3) read -r -p "  到期时间（1m 从现在起一个月，YYYY-MM-DD 当日 UTC 结束，0 永久）：" value || return 0
+               [ -n "$value" ] || continue
+               if [ "$value" = 1m ]; then value=$(_plan_next_month) || return 1; fi
+               new_expiry=$(_secret_expiry "$value") || { log_error "日期无效"; continue; }
+               expires="$new_expiry" ;;
+            4) read -r -p "  每月几号重置（1–31，0 关闭）：" value || return 0
+               [ -n "$value" ] || continue
+               [[ "$value" =~ ^([0-9]|[12][0-9]|3[01])$ ]] || { log_error "日期无效"; continue; }
+               reset="$value"; if [ "$reset" = 0 ]; then reset=off; fi ;;
+            5|6) read -r -p "  新上限（0 不限）：" value || return 0
+                 [ -n "$value" ] || continue
+                 [[ "$value" =~ ^(0|[1-9][0-9]{0,5}|1000000)$ ]] || { log_error "上限无效"; continue; }
+                 if [ "$choice" = 5 ]; then mc="$value"; else mi="$value"; fi ;;
+            *) log_error "选项无效" ;;
+        esac
+    done
+    read -r -p "  确认应用到 $name？[y/N] " confirm || return 0
+    [[ "$confirm" = y || "$confirm" = Y ]] || return 0
+    ipqos_locked _secret_change_locked _apply_plan_locked "$name" "$revision" "$rate" "$quota" "$expires" "$reset" "$mc" "$mi" ||
+        { log_error "更新失败，请检查上面的错误信息"; return 1; }
+    log_success "已保存 $name 的设置"
+    secret_show_limits "$name"
 }
 
 # Save secrets database
@@ -3311,7 +3461,7 @@ secret_list() {
     printf "  ${BOLD}%-4s %-16s %-10s %-10s %-12s %-12s${NC}\n" "#" "标签" "状态" "创建时间" "入站流量" "出站流量"
     echo -e "  ${DIM}$(_repeat '─' 70)${NC}"
 
-    local i
+    local i plan_quota
     for i in "${!SECRETS_LABELS[@]}"; do
         local label="${SECRETS_LABELS[$i]}"
         local enabled="${SECRETS_ENABLED[$i]}"
@@ -3370,6 +3520,12 @@ secret_list() {
         printf "  %-4s %-16s ${status_icon} %-8b %-10s %-12s %-12s" \
             "$((i+1))" "$label" "$status_text" "$created_fmt" "$traffic_in_fmt" "$traffic_out_fmt"
         echo -e "${expiry_info}"
+
+        if [ "${1:-}" = menu ]; then
+            plan_quota=不限
+            [ "${SECRETS_QUOTA[$i]:-0}" = 0 ] || plan_quota=$(format_bytes "${SECRETS_QUOTA[$i]}")
+            printf '       每个 IP %s  ·  配额 %s  ·  到期 %s\n' "$(ipqos_format "$label")" "$plan_quota" "$(_plan_date_text "${_exp:-0}")"
+        fi
 
         # Show note if present
         [ -n "${SECRETS_NOTES[$i]:-}" ] && echo -e "       ${DIM}📝 ${SECRETS_NOTES[$i]}${NC}"
@@ -3566,7 +3722,15 @@ secret_set_limits() {
 }
 
 _secret_set_limits_locked() {
-    local label="$1" max_conns="${2:-}" max_ips="${3:-}" quota="${4:-}" expires="${5:-}" no_restart="${6:-false}"
+    local label="$1"
+    _stage_secret_limits "$@" || return 1
+    _secret_commit "${6:-false}" || return 1
+    log_success "已更新以下账户的限制： '${label}'"
+    secret_show_limits "$label"
+}
+
+_stage_secret_limits() {
+    local label="$1" max_conns="${2:-}" max_ips="${3:-}" quota="${4:-}" expires="${5:-}"
 
     local idx=-1
     local i
@@ -3607,10 +3771,7 @@ _secret_set_limits_locked() {
         SECRETS_EXPIRES[$idx]="$expires"
     fi
 
-    _secret_commit "$no_restart" || return 1
-
-    log_success "已更新以下账户的限制： '${label}'"
-    secret_show_limits "$label"
+    return 0
 }
 
 # Edit note/description for a secret
@@ -4110,7 +4271,7 @@ _secret_change_locked() {
     case "$action" in
         _monthly_reset_locked) files+=("$_QUOTA_RESET_LOG") ;;
         _voucher_redeem_locked) files+=("$VOUCHERS_FILE") ;;
-        _provision_locked) files+=("$_QUOTA_RESET_FILE" "$_QUOTA_RESET_LOG") ;;
+        _provision_locked|_apply_plan_locked) files+=("$_QUOTA_RESET_FILE" "$_QUOTA_RESET_LOG") ;;
         _secret_rotate_locked|_secret_extend_locked|_secret_bulk_extend_locked)
             files+=("$STATS_DIR/.quota_disabled") ;;
     esac
@@ -21684,7 +21845,7 @@ show_speed_limit_menu() {
 show_qos_menu() {
     while true; do
         clear_screen
-        draw_header "QOS 带宽与配额管理"
+        draw_header "QoS 带宽与配额管理"
         ipqos_read || return 1
         echo ""
         load_settings
@@ -21701,6 +21862,7 @@ show_qos_menu() {
         echo -e "  ${DIM}[4]${NC} 发送到期提醒"
         echo -e "  ${DIM}[5]${NC} 分层令牌桶（HTB）QoS 限速"
         echo -e "  ${DIM}[6]${NC} 密钥单 IP 限速（已配置 ${#IP_RATES[@]} 个密钥）"
+        echo -e "  ${DIM}[7]${NC} 密钥套餐（限速、流量、到期与月度重置）"
         echo -e "  ${DIM}[0]${NC} 返回"
         echo ""
 
@@ -21708,6 +21870,7 @@ show_qos_menu() {
         choice=$(read_choice "选项" "0")
         case "$choice" in
             6) show_secret_speed_menu || true; press_any_key ;;
+            7) show_account_plan_menu || true; press_any_key ;;
             1)
                 echo ""
                 echo -en "  ${BOLD}输入单 IP 限速（Mbps，0 表示禁用）：${NC} "
@@ -22297,35 +22460,36 @@ show_secrets_menu() {
         clear_screen
         draw_header "密钥管理"
 
-        secret_list
+        secret_list menu
 
         echo -e "  ${DIM}[1]${NC} 添加新密钥"
         echo -e "  ${DIM}[2]${NC} 移除密钥"
-        echo -e "  ${DIM}[3]${NC} Rotate a secret"
-        echo -e "  ${DIM}[4]${NC} Enable/disable a secret"
-        echo -e "  ${DIM}[5]${NC} 设置用户限制"
-        echo -e "  ${DIM}[6]${NC} Batch 添加密钥"
-        echo -e "  ${DIM}[7]${NC} Batch 移除密钥"
+        echo -e "  ${DIM}[3]${NC} 轮换密钥"
+        echo -e "  ${DIM}[4]${NC} 启用或停用密钥"
+        echo -e "  ${BRIGHT_CYAN}[5]${NC} 密钥套餐（单 IP 限速、流量、到期与连接限制）"
+        echo -e "  ${BRIGHT_CYAN}[v]${NC} 单密钥限速（每个 IP 独立计速）"
+        echo -e "  ${DIM}[6]${NC} 批量添加密钥"
+        echo -e "  ${DIM}[7]${NC} 批量移除密钥"
         echo -e "  ${DIM}[8]${NC} 编辑备注/说明"
         echo -e "  ${DIM}[9]${NC} 重命名密钥（单个或按前缀）"
-        echo -e "  ${DIM}[c]${NC} Clone a secret"
-        echo -e "  ${DIM}[x]${NC} Extend a secret's expiry"
+        echo -e "  ${DIM}[c]${NC} 克隆密钥"
+        echo -e "  ${DIM}[x]${NC} 延长单个密钥的有效期"
         echo -e "  ${DIM}[e]${NC} 批量延长所有到期日期"
         echo -e "  ${DIM}[d]${NC} 禁用或清除过期密钥"
         echo -e "  ${DIM}[s]${NC} 用户统计概览"
         echo -e "  ${DIM}[t]${NC} 密钥排序"
-        echo -e "  ${DIM}[i]${NC} Export / Import"
+        echo -e "  ${DIM}[i]${NC} 导出或导入密钥"
         echo -e "  ${DIM}[f]${NC} 完整密钥信息"
         echo -e "  ${DIM}[/]${NC} 搜索密钥"
         echo -e "  ${DIM}[p]${NC} 用户排行"
         echo -e "  ${DIM}[g]${NC} 生成链接文件"
-        echo -e "  ${DIM}[a]${NC} Archive / Unarchive"
+        echo -e "  ${DIM}[a]${NC} 归档或恢复密钥"
         echo -e "  ${DIM}[b]${NC} 设置/清除单个密钥的广告标签"
         echo -e "  ${DIM}[y]${NC} 设置标签/清除标签/按标签筛选"
         echo -e "  ${DIM}[l]${NC} 查看用户活动日志"
         echo -e "  ${DIM}[q]${NC} 月度配额重置"
         echo -e "  ${DIM}[R]${NC} 轮换所有密钥"
-        echo -e "  ${DIM}[k]${NC} Templates (save / apply / list / delete)"
+        echo -e "  ${DIM}[k]${NC} 限制模板（保存、应用、查看、删除）"
         echo -e "  ${DIM}[0]${NC} 返回"
 
         local choice
@@ -22368,29 +22532,8 @@ show_secrets_menu() {
                 [ -n "$label" ] && { secret_toggle "$label" || true; }
                 press_any_key
                 ;;
-            5)
-                secret_show_limits
-                echo ""
-                echo -en "  ${BOLD}要设置限制的标签或编号：${NC} "
-                local label
-                read -r label
-                # If user entered a number, map to the label at that index
-                if [[ "$label" =~ ^[0-9]+$ ]] && [ "$label" -ge 1 ] && [ "$label" -le "${#SECRETS_LABELS[@]}" ]; then
-                    label="${SECRETS_LABELS[$((label - 1))]}"
-                fi
-                if [ -n "$label" ]; then
-                echo -en "  ${BOLD}最大 TCP 连接数（0=不限）：${NC} "
-                    local mc; read -r mc
-                echo -en "  ${BOLD}最大唯一 IP 数（0=不限）：${NC} "
-                    local mi; read -r mi
-                echo -en "  ${BOLD}流量配额（例如 5G、500M，0=不限）：${NC} "
-                    local dq; read -r dq
-                    echo -en "  ${BOLD}到期时间 date (YYYY-MM-DD, 0=never):${NC} "
-                    local ex; read -r ex
-                    secret_set_limits "$label" "${mc:-0}" "${mi:-0}" "${dq:-0}" "${ex:-0}" || true
-                fi
-                press_any_key
-                ;;
+            5) show_account_plan_menu || true; press_any_key ;;
+            v|V) show_secret_speed_menu || true; press_any_key ;;
             6)
                 echo -e "  ${DIM}输入以空格分隔的标签${NC}"
                 echo -en "  ${BOLD}标签:${NC} "
