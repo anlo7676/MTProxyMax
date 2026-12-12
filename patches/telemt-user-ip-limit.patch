@@ -1,39 +1,43 @@
 diff --git a/src/config/hot_reload/fields.rs b/src/config/hot_reload/fields.rs
-index 0f9bc28..0020f30 100644
+index 0f9bc28..b4de83a 100644
 --- a/src/config/hot_reload/fields.rs
 +++ b/src/config/hot_reload/fields.rs
-@@ -87,6 +87,7 @@ pub struct HotFields {
+@@ -87,6 +87,8 @@ pub struct HotFields {
      /// Recurring UTC calendars accepted by the active runtime source.
      pub user_quota_periods: std::collections::HashMap<String, crate::config::UserQuotaPeriod>,
      pub user_rate_limits: std::collections::HashMap<String, crate::config::RateLimitBps>,
++    pub mtpm_revision: String,
 +    pub user_ip_rate_limits: std::collections::HashMap<String, crate::config::RateLimitBps>,
      pub cidr_rate_limits: std::collections::HashMap<CidrRateLimitKey, crate::config::RateLimitBps>,
      pub user_max_unique_ips: std::collections::HashMap<String, usize>,
      pub user_max_unique_ips_global_each: usize,
-@@ -219,6 +220,7 @@ impl HotFields {
+@@ -219,6 +221,8 @@ impl HotFields {
              user_data_quota: cfg.access.user_data_quota.clone(),
              user_quota_periods: cfg.access.user_quota_periods.clone(),
              user_rate_limits: cfg.access.user_rate_limits.clone(),
++            mtpm_revision: cfg.access.mtpm_revision.clone(),
 +            user_ip_rate_limits: cfg.access.user_ip_rate_limits.clone(),
              cidr_rate_limits: cfg.access.cidr_rate_limits.clone(),
              user_max_unique_ips: cfg.access.user_max_unique_ips.clone(),
              user_max_unique_ips_global_each: cfg.access.user_max_unique_ips_global_each,
-@@ -342,6 +344,7 @@ pub(crate) fn overlay_hot_fields(old: &ProxyConfig, new: &ProxyConfig) -> ProxyC
+@@ -342,6 +346,8 @@ pub(crate) fn overlay_hot_fields(old: &ProxyConfig, new: &ProxyConfig) -> ProxyC
      cfg.access.user_data_quota = new.access.user_data_quota.clone();
      cfg.access.user_quota_periods = new.access.user_quota_periods.clone();
      cfg.access.user_rate_limits = new.access.user_rate_limits.clone();
++    cfg.access.mtpm_revision = new.access.mtpm_revision.clone();
 +    cfg.access.user_ip_rate_limits = new.access.user_ip_rate_limits.clone();
      cfg.access.cidr_rate_limits = new.access.cidr_rate_limits.clone();
      cfg.access.user_max_unique_ips = new.access.user_max_unique_ips.clone();
      cfg.access.user_max_unique_ips_global_each = new.access.user_max_unique_ips_global_each;
 diff --git a/src/config/load/strict_keys.rs b/src/config/load/strict_keys.rs
-index 29b57a2..0e81498 100644
+index 29b57a2..64d6fec 100644
 --- a/src/config/load/strict_keys.rs
 +++ b/src/config/load/strict_keys.rs
-@@ -461,6 +461,7 @@ const ACCESS_CONFIG_KEYS: &[&str] = &[
+@@ -461,6 +461,8 @@ const ACCESS_CONFIG_KEYS: &[&str] = &[
      "user_data_quota",
      "user_quota_periods",
      "user_rate_limits",
++    "mtpm_revision",
 +    "user_ip_rate_limits",
      "cidr_rate_limits",
      "user_max_unique_ips",
@@ -56,13 +60,21 @@ index e677ad4..799c3ab 100644
              .and_then(|access| access.get(access_map))
              .and_then(toml::Value::as_table)
 diff --git a/src/config/load/validate_runtime.rs b/src/config/load/validate_runtime.rs
-index 2dc43ef..73627e3 100644
+index 2dc43ef..4d20ffa 100644
 --- a/src/config/load/validate_runtime.rs
 +++ b/src/config/load/validate_runtime.rs
-@@ -191,6 +191,18 @@ pub(super) fn validate(config: &mut ProxyConfig) -> Result<()> {
+@@ -191,6 +191,26 @@ pub(super) fn validate(config: &mut ProxyConfig) -> Result<()> {
          ));
      }
  
++    let revision = &config.access.mtpm_revision;
++    if !revision.is_empty()
++        && (revision.len() != 32 || !revision.bytes().all(|b| b.is_ascii_hexdigit()))
++    {
++        return Err(ProxyError::Config(
++            "invalid access.mtpm_revision".to_string(),
++        ));
++    }
 +    for (user, limit) in &config.access.user_ip_rate_limits {
 +        if !config.access.users.contains_key(user)
 +            || config.access.user_rate_limits.contains_key(user)
@@ -79,13 +91,17 @@ index 2dc43ef..73627e3 100644
          if limit.up_bps == 0 && limit.down_bps == 0 {
              return Err(ProxyError::Config(format!(
 diff --git a/src/config/types/access.rs b/src/config/types/access.rs
-index 7db7900..79ba52c 100644
+index 7db7900..25bb4b3 100644
 --- a/src/config/types/access.rs
 +++ b/src/config/types/access.rs
-@@ -44,6 +44,10 @@ pub struct AccessConfig {
+@@ -44,6 +44,14 @@ pub struct AccessConfig {
      #[serde(default)]
      pub user_rate_limits: HashMap<String, RateLimitBps>,
  
++    /// Opaque manager request ID. Changes even if the rate map stays identical.
++    #[serde(default)]
++    pub mtpm_revision: String,
++
 +    /// Separate transport ceiling for each (authenticated user, client IP).
 +    #[serde(default)]
 +    pub user_ip_rate_limits: HashMap<String, RateLimitBps>,
@@ -93,43 +109,46 @@ index 7db7900..79ba52c 100644
      /// Per-CIDR aggregate transport rate limits in bits-per-second.
      ///
      /// Explicit CIDR keys use longest-prefix-wins semantics. Auto-template
-@@ -96,6 +100,7 @@ impl Default for AccessConfig {
+@@ -96,6 +104,8 @@ impl Default for AccessConfig {
              user_data_quota: HashMap::new(),
              user_quota_periods: HashMap::new(),
              user_rate_limits: HashMap::new(),
++            mtpm_revision: String::new(),
 +            user_ip_rate_limits: HashMap::new(),
              cidr_rate_limits: HashMap::new(),
              user_source_deny: HashMap::new(),
              user_max_unique_ips: HashMap::new(),
 diff --git a/src/maestro/orchestrator.rs b/src/maestro/orchestrator.rs
-index 881e9cf..d345734 100644
+index 881e9cf..e99624c 100644
 --- a/src/maestro/orchestrator.rs
 +++ b/src/maestro/orchestrator.rs
-@@ -123,6 +123,7 @@ pub(super) async fn run_telemt_core(
+@@ -123,6 +123,8 @@ pub(super) async fn run_telemt_core(
      let _ = traffic_limiter.apply_policy_from_source(
          1,
          config.access.user_rate_limits.clone(),
 +        config.access.user_ip_rate_limits.clone(),
++        &config.access.mtpm_revision,
          config.access.cidr_rate_limits.clone(),
      );
      let shared_state = ProxySharedState::new_with_process_authorities(
 diff --git a/src/maestro/reload_supervisor.rs b/src/maestro/reload_supervisor.rs
-index 0991ab3..14352f4 100644
+index 0991ab3..40bddf9 100644
 --- a/src/maestro/reload_supervisor.rs
 +++ b/src/maestro/reload_supervisor.rs
-@@ -342,6 +342,7 @@ impl ReloadSupervisor {
+@@ -342,6 +342,8 @@ impl ReloadSupervisor {
              .apply_policy_from_source(
                  new_runtime.id,
                  config.access.user_rate_limits.clone(),
 +                config.access.user_ip_rate_limits.clone(),
++                &config.access.mtpm_revision,
                  config.access.cidr_rate_limits.clone(),
              );
          new_runtime
 diff --git a/src/maestro/runtime_tasks.rs b/src/maestro/runtime_tasks.rs
-index b8a1970..1920f6a 100644
+index b8a1970..20a535f 100644
 --- a/src/maestro/runtime_tasks.rs
 +++ b/src/maestro/runtime_tasks.rs
-@@ -234,8 +234,20 @@ pub(crate) async fn spawn_runtime_tasks(
+@@ -234,8 +234,21 @@ pub(crate) async fn spawn_runtime_tasks(
      });
  
      let limiter = shared_state.traffic_limiter.clone();
@@ -142,6 +161,7 @@ index b8a1970..1920f6a 100644
 +    });
      let mut config_rx_rate_limits = config_rx.clone();
      task_scope.spawn(async move {
++        let mut prev_revision = config_rx_rate_limits.borrow().access.mtpm_revision.clone();
 +        let mut prev_user_ip_limits = config_rx_rate_limits
 +            .borrow()
 +            .access
@@ -150,10 +170,11 @@ index b8a1970..1920f6a 100644
          let mut prev_user_limits = config_rx_rate_limits
              .borrow()
              .access
-@@ -252,14 +264,17 @@ pub(crate) async fn spawn_runtime_tasks(
+@@ -252,14 +265,20 @@ pub(crate) async fn spawn_runtime_tasks(
              }
              let cfg = config_rx_rate_limits.borrow_and_update().clone();
              if prev_user_limits != cfg.access.user_rate_limits
++                || prev_revision != cfg.access.mtpm_revision
 +                || prev_user_ip_limits != cfg.access.user_ip_rate_limits
                  || prev_cidr_limits != cfg.access.cidr_rate_limits
              {
@@ -161,15 +182,17 @@ index b8a1970..1920f6a 100644
                      generation_id,
                      cfg.access.user_rate_limits.clone(),
 +                    cfg.access.user_ip_rate_limits.clone(),
++                    &cfg.access.mtpm_revision,
                      cfg.access.cidr_rate_limits.clone(),
                  );
                  prev_user_limits = cfg.access.user_rate_limits.clone();
++                prev_revision = cfg.access.mtpm_revision.clone();
 +                prev_user_ip_limits = cfg.access.user_ip_rate_limits.clone();
                  prev_cidr_limits = cfg.access.cidr_rate_limits.clone();
              }
          }
 diff --git a/src/main.rs b/src/main.rs
-index 8e2f307..4620b7c 100644
+index 8e2f307..1392a51 100644
 --- a/src/main.rs
 +++ b/src/main.rs
 @@ -42,6 +42,14 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -181,7 +204,7 @@ index 8e2f307..4620b7c 100644
 +            .enable_all()
 +            .build()?
 +            .block_on(config::ProxyConfig::load_prepared(args[1].clone().into()))?;
-+        println!("mtpm-ipqos1");
++        println!("mtpm-ipqos2");
 +        return Ok(());
 +    }
      let cmd = cli::parse_command(&args);
@@ -376,7 +399,7 @@ index 98fc15f..4522ee8 100644
                  },
                  _binding: binding,
 diff --git a/src/proxy/traffic_limiter/limiter.rs b/src/proxy/traffic_limiter/limiter.rs
-index b75fdb5..fb4cf23 100644
+index b75fdb5..2132b24 100644
 --- a/src/proxy/traffic_limiter/limiter.rs
 +++ b/src/proxy/traffic_limiter/limiter.rs
 @@ -50,6 +50,8 @@ impl TrafficLimiter {
@@ -393,19 +416,26 @@ index b75fdb5..fb4cf23 100644
          cidr_limits: HashMap<CidrRateLimitKey, RateLimitBps>,
      ) {
 -        let _ = self.apply_policy_inner(None, user_limits, cidr_limits);
-+        let _ = self.apply_policy_inner(None, user_limits, HashMap::new(), cidr_limits);
++        let _ = self.apply_policy_inner(None, user_limits, HashMap::new(), "", cidr_limits);
      }
  
      /// Publishes policy only when the source runtime is not older than the active source.
-@@ -73,15 +75,17 @@ impl TrafficLimiter {
+@@ -73,15 +75,25 @@ impl TrafficLimiter {
          &self,
          source_generation: u64,
          user_limits: HashMap<String, RateLimitBps>,
 +        ip_limits: HashMap<String, RateLimitBps>,
++        mtpm_revision: &str,
          cidr_limits: HashMap<CidrRateLimitKey, RateLimitBps>,
      ) -> bool {
 -        self.apply_policy_inner(Some(source_generation), user_limits, cidr_limits)
-+        self.apply_policy_inner(Some(source_generation), user_limits, ip_limits, cidr_limits)
++        self.apply_policy_inner(
++            Some(source_generation),
++            user_limits,
++            ip_limits,
++            mtpm_revision,
++            cidr_limits,
++        )
      }
  
      fn apply_policy_inner(
@@ -413,10 +443,11 @@ index b75fdb5..fb4cf23 100644
          source_generation: Option<u64>,
          user_limits: HashMap<String, RateLimitBps>,
 +        ip_limits: HashMap<String, RateLimitBps>,
++        mtpm_revision: &str,
          cidr_limits: HashMap<CidrRateLimitKey, RateLimitBps>,
      ) -> bool {
          let filtered_users = user_limits
-@@ -147,9 +151,10 @@ impl TrafficLimiter {
+@@ -147,9 +159,10 @@ impl TrafficLimiter {
          };
          let source_generation = source_generation.unwrap_or(current.source_generation);
  
@@ -430,7 +461,7 @@ index b75fdb5..fb4cf23 100644
          self.cidr_scope
              .policy_entries
              .store(cidr_policy_entries as u64, Ordering::Relaxed);
-@@ -158,6 +163,7 @@ impl TrafficLimiter {
+@@ -158,6 +171,7 @@ impl TrafficLimiter {
              revision,
              source_generation,
              user_limits: filtered_users,
@@ -438,7 +469,7 @@ index b75fdb5..fb4cf23 100644
              cidr_rules_v4,
              cidr_rules_v6,
              cidr_auto_rules_v4,
-@@ -165,6 +171,25 @@ impl TrafficLimiter {
+@@ -165,6 +179,25 @@ impl TrafficLimiter {
              cidr_rule_keys,
          }));
  
@@ -452,7 +483,7 @@ index b75fdb5..fb4cf23 100644
 +                .map(|(user, rate)| format!("{user}|{}|{}", rate.up_bps, rate.down_bps))
 +                .collect();
 +            rows.sort_unstable();
-+            let receipt = format!("mtpm-ipqos1\n{}\n", rows.join("\n"));
++            let receipt = format!("mtpm-ipqos2 {mtpm_revision}\n{}\n", rows.join("\n"));
 +            let tmp = "/dev/shm/mtpm-ipqos.tmp";
 +            if let Err(err) = std::fs::write(tmp, receipt)
 +                .and_then(|()| std::fs::rename(tmp, "/dev/shm/mtpm-ipqos"))
@@ -464,7 +495,7 @@ index b75fdb5..fb4cf23 100644
          drop(policy_update);
          self.maybe_cleanup();
          true
-@@ -187,6 +212,19 @@ impl TrafficLimiter {
+@@ -187,6 +220,19 @@ impl TrafficLimiter {
          }))
      }
  
@@ -484,7 +515,7 @@ index b75fdb5..fb4cf23 100644
      pub(super) fn build_binding(
          self: &Arc<Self>,
          user: &str,
-@@ -194,7 +232,43 @@ impl TrafficLimiter {
+@@ -194,7 +240,43 @@ impl TrafficLimiter {
          policy: &PolicySnapshot,
      ) -> Arc<TrafficLeaseBinding> {
          let mut user_bucket = None;
@@ -529,7 +560,7 @@ index b75fdb5..fb4cf23 100644
              let bucket = self.user_buckets.get_or_insert_with(
                  user,
                  || {
-@@ -251,6 +325,7 @@ impl TrafficLimiter {
+@@ -251,6 +333,7 @@ impl TrafficLimiter {
          Arc::new(TrafficLeaseBinding {
              limiter: Arc::clone(self),
              revision: policy.revision,
@@ -538,7 +569,7 @@ index b75fdb5..fb4cf23 100644
              cidr_bucket,
              cidr_user_key,
 diff --git a/src/proxy/traffic_limiter/tests.rs b/src/proxy/traffic_limiter/tests.rs
-index dc62b41..a63dd26 100644
+index dc62b41..571414d 100644
 --- a/src/proxy/traffic_limiter/tests.rs
 +++ b/src/proxy/traffic_limiter/tests.rs
 @@ -73,11 +73,11 @@ fn stale_runtime_cannot_overwrite_newer_rate_policy() {
@@ -546,30 +577,36 @@ index dc62b41..a63dd26 100644
      let mut newer = HashMap::new();
      newer.insert("alice".to_string(), rate(2_000, 3_000));
 -    assert!(limiter.apply_policy_from_source(2, newer, HashMap::new()));
-+    assert!(limiter.apply_policy_from_source(2, newer, HashMap::new(), HashMap::new()));
++    assert!(limiter.apply_policy_from_source(2, newer, HashMap::new(), "", HashMap::new()));
  
      let mut stale = HashMap::new();
      stale.insert("alice".to_string(), rate(1_000, 1_000));
 -    assert!(!limiter.apply_policy_from_source(1, stale, HashMap::new()));
-+    assert!(!limiter.apply_policy_from_source(1, stale, HashMap::new(), HashMap::new()));
++    assert!(!limiter.apply_policy_from_source(1, stale, HashMap::new(), "", HashMap::new()));
  
      let policy = limiter.policy.load_full();
      assert_eq!(policy.source_generation, 2);
-@@ -88,11 +88,11 @@ fn stale_runtime_cannot_overwrite_newer_rate_policy() {
+@@ -88,11 +88,17 @@ fn stale_runtime_cannot_overwrite_newer_rate_policy() {
  #[test]
  fn active_runtime_can_publish_same_generation_rate_update() {
      let limiter = TrafficLimiter::new();
 -    assert!(limiter.apply_policy_from_source(4, HashMap::new(), HashMap::new()));
-+    assert!(limiter.apply_policy_from_source(4, HashMap::new(), HashMap::new(), HashMap::new()));
++    assert!(limiter.apply_policy_from_source(
++        4,
++        HashMap::new(),
++        HashMap::new(),
++        "",
++        HashMap::new()
++    ));
      let mut updated = HashMap::new();
      updated.insert("alice".to_string(), rate(4_000, 5_000));
  
 -    assert!(limiter.apply_policy_from_source(4, updated, HashMap::new()));
-+    assert!(limiter.apply_policy_from_source(4, updated, HashMap::new(), HashMap::new()));
++    assert!(limiter.apply_policy_from_source(4, updated, HashMap::new(), "", HashMap::new()));
  
      let policy = limiter.policy.load_full();
      assert_eq!(policy.source_generation, 4);
-@@ -491,3 +491,86 @@ fn reservation_refund_stays_with_retired_binding() {
+@@ -491,3 +497,86 @@ fn reservation_refund_stays_with_retired_binding() {
  
      assert_eq!(old_bucket.down.used_at(epoch), Some(0));
  }
@@ -597,7 +634,7 @@ index dc62b41..a63dd26 100644
 +                },
 +            );
 +        }
-+        assert!(l.apply_policy_from_source(1, HashMap::new(), limits, HashMap::new()));
++        assert!(l.apply_policy_from_source(1, HashMap::new(), limits, "", HashMap::new()));
 +    };
 +    apply(1_000_000_u64);
 +    let bucket = bind(&a);
@@ -611,7 +648,7 @@ index dc62b41..a63dd26 100644
 +    apply(2_000_000);
 +    assert_eq!(bind(&a).rates.get(RateDirection::Up), 2_000_000);
 +    assert_eq!(bind(&b).rates.get(RateDirection::Down), 4_000_000);
-+    assert!(l.apply_policy_from_source(1, HashMap::new(), HashMap::new(), HashMap::new()));
++    assert!(l.apply_policy_from_source(1, HashMap::new(), HashMap::new(), "", HashMap::new()));
 +    assert_eq!(
 +        a.try_consume(RateDirection::Up, 1_000_000).granted,
 +        1_000_000
@@ -629,7 +666,7 @@ index dc62b41..a63dd26 100644
 +    let mut rules = HashMap::new();
 +    rules.insert("a".to_string(), rate(5_000_000, 5_000_000));
 +    rules.insert("b".to_string(), rate(20_000_000, 20_000_000));
-+    assert!(l.apply_policy_from_source(1, HashMap::new(), rules, HashMap::new()));
++    assert!(l.apply_policy_from_source(1, HashMap::new(), rules, "", HashMap::new()));
 +    let group = |name: &str, ip: &str| {
 +        let lease = l.acquire_lease(name, ip.parse().unwrap()).unwrap();
 +        let bucket = lease.binding.load().user_bucket.clone().unwrap();

@@ -12,7 +12,7 @@ on:
         required: true
         default: '3.5.17-66708d2'
       ipqos:
-        description: 'Build the per-secret per-IP engine with a separate -ipqos1 tag'
+        description: 'Build the per-secret per-IP engine with a separate -ipqos2 tag'
         type: boolean
         default: true
 
@@ -59,7 +59,7 @@ jobs:
             test "$COMMIT" = 66708d2
             test "$VERSION" = 3.5.17-66708d2
             COMMIT=66708d2866f3f3a4541c4fa67984d408e71a8af4
-            VERSION="$VERSION-ipqos1"
+            VERSION="$VERSION-ipqos2"
             sha=$(sed -n 's/^IPQOS_PATCH_SHA="\([0-9a-f]*\)"$/\1/p' mtproxymax.sh)
             echo "$sha  patches/telemt-user-ip-limit.patch" | sha256sum -c -
           else
