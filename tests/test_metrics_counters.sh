@@ -31,11 +31,12 @@ SECRETS_ENABLED=(true true)
 printf 'alice|0123456789abcdef0123456789abcdef|0|true|0|0|0|0||\nbob|abcdef0123456789abcdef0123456789|0|true|0|0|0|0||\n' > "$SECRETS_FILE"
 telegram_generate_service_script
 DAEMON="$INSTALL_DIR/mtproxymax-telegram.sh"
-for fn in get_stats update_traffic; do
+for fn in get_stats update_traffic _update_traffic_locked _save_traffic_locked apply_pending_traffic_resets load_traffic; do
     sed -n "/^${fn}()/,/^}/p" "$DAEMON" >> "$TEST_TMPDIR/daemon-functions.sh"
 done
 source "$TEST_TMPDIR/daemon-functions.sh"
-save_traffic() { :; }
+TRAFFIC_FILE="$STATS_DIR/cumulative_traffic"
+USER_TRAFFIC_FILE="$STATS_DIR/user_traffic"
 declare -A _cum_user_in=() _cum_user_out=() _prev_user_in=() _prev_user_out=()
 
 for suffix in '' _total; do

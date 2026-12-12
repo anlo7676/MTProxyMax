@@ -114,8 +114,8 @@ unset FAKE_FLOCK_HOLD
 # Everything above passes either way, because it exercises the manager, not the daemon.
 TEST_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DAEMON_FULL="$TEST_TMPDIR/daemon_full.sh"
-awk "/<<[[:space:]]*'TELEGRAM_SCRIPT'/{f=1;next} /^TELEGRAM_SCRIPT\$/{f=0} f" \
-    "$TEST_ROOT/mtproxymax.sh" >"$DAEMON_FULL"
+telegram_generate_service_script || exit 1
+cp "$INSTALL_DIR/mtproxymax-telegram.sh" "$DAEMON_FULL" || exit 1
 assert_eq "generated daemon captured" "yes" \
     "$([ -s "$DAEMON_FULL" ] && echo yes || echo no)"
 

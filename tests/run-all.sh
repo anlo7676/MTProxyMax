@@ -90,8 +90,13 @@ for t in "${SELECTED[@]}"; do
     rc=$?
     elapsed=$SECONDS
 
-    n_pass=$(printf '%s\n' "$output" | grep -c '^  PASS' || true)
-    n_fail=$(printf '%s\n' "$output" | grep -c '^  FAIL' || true)
+    n_pass=$(printf '%s\n' "$output" | grep -Ec '^([[:space:]]*PASS)([[:space:]:]|$)' || true)
+    n_fail=$(printf '%s\n' "$output" | grep -Ec '^([[:space:]]*FAIL)([[:space:]:]|$)' || true)
+    if [ "$rc" -eq 0 ] && { [ "$n_fail" -gt 0 ] ||
+        { [ "$n_pass" -eq 0 ] && ! grep -q '^SKIP:' <<< "$output"; }; }; then
+        printf '      ! failed assertions or no PASS lines reported\n'
+        rc=1
+    fi
 
     if [ "$rc" -ne 0 ]; then
         if is_quarantined "$t"; then
@@ -110,7 +115,7 @@ for t in "${SELECTED[@]}"; do
             printf '%s\n' "$output" | sed 's/^/      | /'
             echo
         fi
-    elif printf '%s\n' "$output" | grep -q '^SKIP:'; then
+    elif [ "$n_pass" -eq 0 ] && grep -q '^SKIP:' <<< "$output"; then
         status="SKIP"
         SKIPPED=$((SKIPPED + 1))
         printf 'SKIP  %-40s %s\n' "$t" "$(printf '%s\n' "$output" | grep -m1 '^SKIP:')"
@@ -118,11 +123,6 @@ for t in "${SELECTED[@]}"; do
         status="PASS"
         PASSED=$((PASSED + 1))
         printf 'PASS  %-40s %d/%d assertions  %ds\n' "$t" "$n_pass" "$((n_pass + n_fail))" "$elapsed"
-        # A green test that reported no assertions is worth flagging: it usually means
-        # the harness never ran, not that everything is fine.
-        if [ "$n_pass" -eq 0 ]; then
-            printf '      ! no PASS lines reported — did the test actually run?\n'
-        fi
         # A quarantined test that now passes means the entry is stale. That is the way a
         # quarantine list rots: the upstream fix lands, the entry stays, and the suite
         # keeps advertising a failure it no longer has. Report it so it gets removed.

@@ -235,6 +235,17 @@ assert_contains "confirmed rotate reaches the manager" "secret rotate alice" "$(
 run_cb superadmin 111 "c:remove:alice"
 assert_contains "confirmed remove reaches the manager" "secret remove alice" "$(cat "$CALLS")"
 
+printf 'standard|10|2|1G|0|test\n' > "$INSTALL_DIR/templates.conf"
+run_cb superadmin 111 'k:d:standard:0'
+assert_contains "delete a template without a matching secret" 'c:tpldel:standard' "$(cat "$EDITS")"
+assert_eq "requesting deletion leaves the template intact" "" "$(cat "$CALLS")"
+run_cb reseller 333 'c:tpldel:standard'
+assert_eq "reseller cannot delete a template" "" "$(cat "$CALLS")"
+run_cb superadmin 111 'c:tplset:standard:c20'
+assert_contains "template edit reaches the manager" 'template save standard 20' "$(cat "$CALLS")"
+run_cb superadmin 111 'c:tpldel:standard'
+assert_contains "confirmed deletion reaches the manager" 'template delete standard' "$(cat "$CALLS")"
+
 # ── A stale label must not reach the manager ─────────────────────────────────
 # secrets.conf is editable and a menu can outlive the secret it names.
 reset_audit
@@ -264,7 +275,7 @@ cap_leaks() {
         case "$key" in
             # Destructive verbs must be superadmin because _process_cmd
             # re-checks superadmin inside /mp_remove.
-            a:remove|c:remove)
+            a:remove|c:remove|c:tplset|c:tpldel)
                 [ "$cap" = "superadmin" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;
             a:enable|a:disable|a:rotate|c:enable|c:disable|c:rotate|u:l|u:s|t|t:w|t:u|y|y:e|s)
                 [ "$cap" = "admin" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;

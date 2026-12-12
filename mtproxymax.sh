@@ -1266,7 +1266,9 @@ _engine_install() {
         _engine_prepare_instances || return 1
     fi
 
-    if $running; then flush_traffic_to_disk 2>/dev/null || true; fi
+    if $running && [ "${restoring_traffic:-false}" != true ]; then
+        flush_traffic_to_disk || log_warn "引擎切换前未能保存流量计数"
+    fi
     if $replace && $launch; then
         if $running; then
             docker stop --timeout 10 "$CONTAINER_NAME" >/dev/null || return 1
@@ -1556,14 +1558,19 @@ _save_secrets_locked() {
     local tmp
     tmp=$(_mktemp "$INSTALL_DIR") || { log_error "无法创建临时文件"; return 1; }
 
-    echo "# MTProxyMax 密钥数据库——v${VERSION}" > "$tmp"
-    echo "# Format: LABEL|SECRET|CREATED_TS|ENABLED|MAX_CONNS|MAX_IPS|QUOTA_BYTES|EXPIRES|NOTES|AD_TAG" >> "$tmp"
-    echo "# 请勿手动编辑，请使用 'mtproxymax secret' 命令" >> "$tmp"
+    printf '%s\n' "# MTProxyMax 密钥数据库——v${VERSION}" \
+        "# Format: LABEL|SECRET|CREATED_TS|ENABLED|MAX_CONNS|MAX_IPS|QUOTA_BYTES|EXPIRES|NOTES|AD_TAG" \
+        "# 请勿手动编辑，请使用 'mtproxymax secret' 命令" > "$tmp" || { rm -f "$tmp"; return 1; }
 
     if [ ${#SECRETS_LABELS[@]} -gt 0 ]; then
         local i
         for i in "${!SECRETS_LABELS[@]}"; do
-            echo "${SECRETS_LABELS[$i]}|${SECRETS_KEYS[$i]}|${SECRETS_CREATED[$i]}|${SECRETS_ENABLED[$i]}|${SECRETS_MAX_CONNS[$i]:-0}|${SECRETS_MAX_IPS[$i]:-0}|${SECRETS_QUOTA[$i]:-0}|${SECRETS_EXPIRES[$i]:-0}|${SECRETS_NOTES[$i]:-}|${SECRETS_AD_TAGS[$i]:-}" >> "$tmp"
+            if [[ "${SECRETS_NOTES[$i]:-}" == *[$'\r\n|']* ]]; then
+                log_error "密钥备注包含无效字符"
+                rm -f "$tmp"
+                return 1
+            fi
+            printf '%s\n' "${SECRETS_LABELS[$i]}|${SECRETS_KEYS[$i]}|${SECRETS_CREATED[$i]}|${SECRETS_ENABLED[$i]}|${SECRETS_MAX_CONNS[$i]:-0}|${SECRETS_MAX_IPS[$i]:-0}|${SECRETS_QUOTA[$i]:-0}|${SECRETS_EXPIRES[$i]:-0}|${SECRETS_NOTES[$i]:-}|${SECRETS_AD_TAGS[$i]:-}" >> "$tmp" || { rm -f "$tmp"; return 1; }
         done
     fi
 
@@ -2561,7 +2568,7 @@ _FLOCK_WAIT_SUPPORTED=""
 _flock_supports_wait() {
     if [ -z "$_FLOCK_WAIT_SUPPORTED" ]; then
         if command -v flock >/dev/null 2>&1 &&
-            (exec 9>/dev/null; flock -w 0 9) 2>/dev/null; then
+            (exec 9</dev/null; flock -s -w 0 9) 2>/dev/null; then
             _FLOCK_WAIT_SUPPORTED="yes"
         else
             _FLOCK_WAIT_SUPPORTED="no"
@@ -2593,9 +2600,9 @@ flush_traffic_to_disk() {
     local _tf="${_stats_dir}/cumulative_traffic"
     local _utf="${_stats_dir}/user_traffic"
     local _snap="${_stats_dir}/user_traffic_snapshot"
-    mkdir -p "$_stats_dir" 2>/dev/null
+    mkdir -p "$_stats_dir" || return 1
     # Acquire lock to prevent race with daemon's save_traffic
-    exec 9>"${_stats_dir}/.traffic.lock"
+    exec 9>"${_stats_dir}/.traffic.lock" || return 1
     # Report failure rather than returning 0: this used to claim success while writing
     # nothing, which silently discarded counters. Plain stderr, not log_error(), because
     # this also runs from the daemon, which has no logging helpers of its own.
@@ -2608,7 +2615,7 @@ flush_traffic_to_disk() {
     # Load existing cumulative totals
     local cum_in=0 cum_out=0
     if [ -f "$_tf" ]; then
-        IFS='|' read -r cum_in cum_out < "$_tf"
+        IFS='|' read -r cum_in cum_out < "$_tf" || true
     fi
     [[ "${cum_in:-0}" =~ ^[0-9]+$ ]] || cum_in=0
     [[ "${cum_out:-0}" =~ ^[0-9]+$ ]] || cum_out=0
@@ -2637,7 +2644,7 @@ flush_traffic_to_disk() {
     # Load previous global snapshot
     local snap_gin=0 snap_gout=0
     if [ -f "${_stats_dir}/global_traffic_snapshot" ]; then
-        IFS='|' read -r snap_gin snap_gout < "${_stats_dir}/global_traffic_snapshot"
+        IFS='|' read -r snap_gin snap_gout < "${_stats_dir}/global_traffic_snapshot" || true
     fi
     [[ "${snap_gin:-0}" =~ ^[0-9]+$ ]] || snap_gin=0
     [[ "${snap_gout:-0}" =~ ^[0-9]+$ ]] || snap_gout=0
@@ -2684,9 +2691,14 @@ flush_traffic_to_disk() {
             [[ "$label" =~ ^# ]] && continue; [ -z "$secret" ] && continue
             [ "$enabled" != "true" ] && continue
             local ui uo
-            ui=$(echo "$_metrics" | awk -v u="$label" '$0 ~ "^telemt_user_octets_from_client_total\\{.*user=\"" u "\"" {print $NF}')
-            uo=$(echo "$_metrics" | awk -v u="$label" '$0 ~ "^telemt_user_octets_to_client_total\\{.*user=\"" u "\"" {print $NF}')
-            ui=${ui:-0}; uo=${uo:-0}
+            read -r ui uo < <(awk -v u="$label" '
+                index($0, "user=\"" u "\"") {
+                    if (/^telemt_user_octets_from_client_total\{/) rx+=$NF
+                    if (/^telemt_user_octets_to_client_total\{/) tx+=$NF
+                }
+                END {printf "%.0f %.0f\n", rx+0, tx+0}' <<< "$_metrics")
+            [[ "$ui" =~ ^[0-9]+$ ]] || ui=0
+            [[ "$uo" =~ ^[0-9]+$ ]] || uo=0
             local si=${_fu_snap_in["$label"]:-0} so=${_fu_snap_out["$label"]:-0}
             local di=$((ui - si)) doo=$((uo - so))
             [ "$di" -lt 0 ] 2>/dev/null && di=$ui
@@ -2702,42 +2714,65 @@ flush_traffic_to_disk() {
     # If metrics unavailable, still save existing cumulative (don't lose what we have)
     # Snapshot resets to 0 so next session starts fresh
 
-    # Write cumulative traffic
-    local _tmp
-    _tmp=$(_mktemp "${_stats_dir}") || { exec 9>&-; return; }
-    echo "${cum_in}|${cum_out}" > "$_tmp"
-    mv "$_tmp" "$_tf" 2>/dev/null || { rm -f "$_tmp"; exec 9>&-; return; }
-
-    # Write per-user cumulative
-    _tmp=$(_mktemp "${_stats_dir}") || { exec 9>&-; return; }
-    for _l in "${!_fu_cum_in[@]}"; do
-        echo "${_l}|${_fu_cum_in[$_l]}|${_fu_cum_out[$_l]}" >> "$_tmp"
-    done
-    mv "$_tmp" "$_utf" 2>/dev/null || rm -f "$_tmp"
-
-    # Write per-user snapshot (reset to 0 if metrics were unavailable)
-    _tmp=$(_mktemp "${_stats_dir}") || { exec 9>&-; return; }
-    if $_have_metrics; then
-        for _l in "${!_fu_snap_in[@]}"; do
-            echo "${_l}|${_fu_snap_in[$_l]}|${_fu_snap_out[$_l]}" >> "$_tmp"
-        done
-    else
-        for _l in "${!_fu_cum_in[@]}"; do
-            echo "${_l}|0|0" >> "$_tmp"
-        done
-    fi
-    mv "$_tmp" "$_snap" 2>/dev/null || rm -f "$_tmp"
-
-    # Write global snapshot (reset to 0 if metrics were unavailable)
-    _tmp=$(_mktemp "${_stats_dir}") || { exec 9>&-; return; }
-    if $_have_metrics; then
-        echo "${cur_gin}|${cur_gout}" > "$_tmp"
-    else
-        echo "0|0" > "$_tmp"
-    fi
-    mv "$_tmp" "${_stats_dir}/global_traffic_snapshot" 2>/dev/null || rm -f "$_tmp"
-    exec 9>&-  # Release lock
+    local rc=0
+    _persist_traffic "$_stats_dir" flush || rc=1
+    exec 9>&-
+    return "$rc"
 }
+
+# Both writers hold .traffic.lock. Stage counters and the reload marker together,
+# so a failed write cannot advance a counter without its matching baseline.
+_persist_traffic() (
+    umask 077
+    local dir="$1" mode="$2" tmp user f old
+    local -a files=(cumulative_traffic user_traffic user_traffic_snapshot global_traffic_snapshot) changed=()
+    if [ "$mode" = flush ]; then files+=(.traffic_reset_pending); fi
+    tmp=$(mktemp -d "$dir/.traffic.XXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    for f in "${files[@]}"; do
+        if [ -f "$dir/$f" ]; then cp -p "$dir/$f" "$tmp/$f.old" || return 1; fi
+        : > "$tmp/$f" || return 1
+    done
+    if [ "$mode" = flush ]; then
+        # A full disk reload includes every reset already applied by the manager.
+        echo flush > "$tmp/.traffic_reset_pending" || return 1
+        echo "$cum_in|$cum_out" > "$tmp/cumulative_traffic" || return 1
+        for user in "${!_fu_cum_in[@]}"; do
+            echo "$user|${_fu_cum_in[$user]}|${_fu_cum_out[$user]:-0}" >> "$tmp/user_traffic" || return 1
+            if ! $_have_metrics; then echo "$user|0|0" >> "$tmp/user_traffic_snapshot" || return 1; fi
+        done
+        if $_have_metrics; then
+            for user in "${!_fu_snap_in[@]}"; do
+                echo "$user|${_fu_snap_in[$user]}|${_fu_snap_out[$user]:-0}" >> "$tmp/user_traffic_snapshot" || return 1
+            done
+            echo "$cur_gin|$cur_gout" > "$tmp/global_traffic_snapshot" || return 1
+        else
+            echo '0|0' > "$tmp/global_traffic_snapshot" || return 1
+        fi
+    else
+        echo "$_cum_in|$_cum_out" > "$tmp/cumulative_traffic" || return 1
+        for user in "${!_cum_user_in[@]}"; do
+            echo "$user|${_cum_user_in[$user]}|${_cum_user_out[$user]:-0}" >> "$tmp/user_traffic" || return 1
+        done
+        for user in "${!_prev_user_in[@]}"; do
+            echo "$user|${_prev_user_in[$user]:-0}|${_prev_user_out[$user]:-0}" >> "$tmp/user_traffic_snapshot" || return 1
+        done
+        echo "$_prev_total_in|$_prev_total_out" > "$tmp/global_traffic_snapshot" || return 1
+    fi
+    for f in "${files[@]}"; do
+        if [ -d "$dir/$f" ] || ! mv "$tmp/$f" "$dir/$f"; then
+            for old in "${changed[@]}"; do
+                if [ -f "$tmp/$old.old" ]; then
+                    mv "$tmp/$old.old" "$dir/$old" || { trap - EXIT; echo "traffic recovery required: $tmp" >&2; }
+                else
+                    rm -f "$dir/$old" || return 1
+                fi
+            done
+            return 1
+        fi
+        changed+=("$f")
+    done
+)
 
 # ── Section 8: 密钥 Management ─────────────────────────────
 
@@ -3260,7 +3295,10 @@ get_proxy_link_https() {
 
 # Set per-user limits for a secret
 secret_set_limits() {
-    [ ${#SECRETS_LABELS[@]} -eq 0 ] && load_secrets
+    ipqos_locked _secret_change_locked _secret_set_limits_locked "$@"
+}
+
+_secret_set_limits_locked() {
     local label="$1" max_conns="${2:-}" max_ips="${3:-}" quota="${4:-}" expires="${5:-}" no_restart="${6:-false}"
 
     local idx=-1
@@ -3300,7 +3338,7 @@ secret_set_limits() {
         elif [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
             # Date only — append time component for RFC 3339
             SECRETS_EXPIRES[$idx]="${expires}T23:59:59Z"
-        elif [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]]; then
+        elif [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$ ]]; then
             SECRETS_EXPIRES[$idx]="$expires"
         else
             log_error "到期日期格式无效（使用 YYYY-MM-DD，永不过期则使用 0）"
@@ -3308,11 +3346,7 @@ secret_set_limits() {
         fi
     fi
 
-    save_secrets || return 1
-
-    if [ "$no_restart" != "true" ]; then
-        reload_proxy_config
-    fi
+    _secret_commit "$no_restart" || return 1
 
     log_success "已更新以下账户的限制： '${label}'"
     secret_show_limits "$label"
@@ -3336,8 +3370,9 @@ secret_edit_note() {
     fi
 
     # Validate: no pipe characters or newlines
-    if [[ "$note" == *"|"* ]]; then
-        log_error "备注不能包含竖线字符（|）"
+    [ "$note" = "-" ] && note=""
+    if [[ "$note" == *"|"* || "$note" == *$'\n'* || "$note" == *$'\r'* ]]; then
+        log_error "备注不能包含竖线字符或换行符"
         return 1
     fi
 
@@ -3352,6 +3387,10 @@ secret_edit_note() {
 
 # Set per-secret AdTag (32 hex chars)
 secret_set_adtag() {
+    ipqos_locked _secret_change_locked _secret_set_adtag_locked "$@"
+}
+
+_secret_set_adtag_locked() {
     check_root
     local label="$1" ad_tag="$2" no_restart="${3:-false}"
     [ -z "$label" ] && { log_error "用法： mtproxymax secret adtag <label> [32-hex-tag|clear]"; return 1; }
@@ -3375,16 +3414,17 @@ secret_set_adtag() {
     [ "$idx" = "-1" ] && { log_error "密钥 '${label}' 未找到"; return 1; }
 
     SECRETS_AD_TAGS[$idx]="$ad_tag"
-    save_secrets || return 1
-    if [ "$no_restart" != "true" ]; then
-        reload_proxy_config
-    fi
+    _secret_commit "$no_restart" || return 1
     log_success "已为密钥 '${label}' 设置专用广告标签 '${ad_tag}'"
     audit_log "secret adtag set ${label} ${ad_tag}"
 }
 
 # Clear per-secret AdTag (revert to global default)
 secret_clear_adtag() {
+    ipqos_locked _secret_change_locked _secret_clear_adtag_locked "$@"
+}
+
+_secret_clear_adtag_locked() {
     check_root
     local label="$1" no_restart="${2:-false}"
     local idx=-1 i
@@ -3394,10 +3434,7 @@ secret_clear_adtag() {
     [ "$idx" = "-1" ] && { log_error "密钥 '${label}' 未找到"; return 1; }
 
     SECRETS_AD_TAGS[$idx]=""
-    save_secrets || return 1
-    if [ "$no_restart" != "true" ]; then
-        reload_proxy_config
-    fi
+    _secret_commit "$no_restart" || return 1
     log_success "已清除密钥 '${label}' 的专用广告标签（恢复使用全局默认值）"
     audit_log "secret adtag clear ${label}"
 }
@@ -3427,18 +3464,21 @@ secret_reenable() {
         echo -en "  ${BOLD}是否重置配额流量计数器？[y/N]：${NC} "
         local _ans; read -r _ans
         if [[ "$_ans" =~ ^[yY] ]]; then
-            secret_reset_traffic "$label" "no_reload" >/dev/null 2>&1 || true
-            log_success "已重置 '${label}' 的流量计数器"
+            if secret_reset_traffic "$label" "no_reload" >/dev/null 2>&1; then
+                log_success "已重置 '${label}' 的流量计数器"
+            else
+                log_warn "重置 '${label}' 的流量计数器失败"
+            fi
         fi
     fi
 
     load_settings 2>/dev/null || true
     if [ "${QUOTA_ENFORCEMENT_MODE:-manager}" = "engine" ]; then
-        restart_proxy_container 2>/dev/null || true
+        restart_proxy_container || return 1
     else
-        reload_proxy_config 2>/dev/null || true
+        reload_proxy_config || return 1
     fi
-    log_success "密钥 '${label}' re-enabled"
+    log_success "密钥 '${label}' 已重新启用"
 }
 
 # Reset traffic counters for a secret (or all)
@@ -3714,6 +3754,10 @@ _secret_clone_locked() {
 
 # Extend all secrets' expiry by N days
 secret_bulk_extend() {
+    ipqos_locked _secret_change_locked _secret_bulk_extend_locked "$@"
+}
+
+_secret_bulk_extend_locked() {
     local days="$1"
     [ -z "$days" ] && { log_error "用法： mtproxymax secret bulk-extend <days>"; return 1; }
     [[ "$days" =~ ^[0-9]+$ ]] && [ "$days" -gt 0 ] || { log_error "天数必须是正数"; return 1; }
@@ -3726,9 +3770,10 @@ secret_bulk_extend() {
         local exp="${SECRETS_EXPIRES[$i]:-0}"
         [ "$exp" = "0" ] && continue
 
-        local base_epoch
+        local base_epoch was_expired=false
         base_epoch=$(_iso_to_epoch "$exp")
-        [ "$base_epoch" -le "$now_epoch" ] && base_epoch=$now_epoch
+        [ "$base_epoch" -gt 0 ] || { log_error "到期时间无效：$exp"; return 1; }
+        if [ "$base_epoch" -le "$now_epoch" ]; then was_expired=true; base_epoch=$now_epoch; fi
 
         local new_epoch=$((base_epoch + days * 86400))
         local new_date
@@ -3736,7 +3781,7 @@ secret_bulk_extend() {
         [ -z "$new_date" ] && continue
 
         SECRETS_EXPIRES[$i]="$new_date"
-        [ "${SECRETS_ENABLED[$i]}" = "false" ] && SECRETS_ENABLED[$i]="true"
+        if $was_expired; then SECRETS_ENABLED[$i]="true"; fi
         extended=$((extended + 1))
         log_info "${SECRETS_LABELS[$i]} → ${new_date%%T*}"
     done
@@ -3744,7 +3789,7 @@ secret_bulk_extend() {
     if [ "${extended:-0}" -gt 0 ]; then
         save_secrets || return 1
         reload_proxy_config || return 1
-        log_success "Extended ${extended} secret(s) by ${days} days"
+        log_success "已为 ${extended} 个密钥续期 ${days} 天"
     else
         log_info "没有设置到期日期、可供延长的密钥"
     fi
@@ -3771,7 +3816,11 @@ _secret_import_locked() {
     [ -f "$file" ] || { log_error "File 未找到: ${file}"; return 1; }
 
     local added=0 skipped=0
-    while IFS='|' read -r label key col3 col4 col5 col6 col7 col8 col9 col10 col_rest || [ -n "$label" ]; do
+    local row
+    while IFS= read -r row || [ -n "$row" ]; do
+        row=${row//$'\r'/}
+        [[ "$row" == *'|'* ]] || row=${row//,/|}
+        IFS='|' read -r label key col3 col4 col5 col6 col7 col8 col9 col10 col_rest <<< "$row"
         [[ "$label" =~ ^# ]] || [ -z "$label" ] && continue
         # Skip if label 已存在
         local exists=false i
@@ -3783,8 +3832,11 @@ _secret_import_locked() {
             continue
         fi
         # Validate
-        [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_warn "跳过无效标签：${label}"; continue; }
-        [[ "$key" =~ ^[a-fA-F0-9]{32}$ ]] || { log_warn "跳过 ${label} 的无效密钥"; continue; }
+        if [[ "$row" =~ [[:cntrl:]] || -n "$col_rest" || ! "$label" =~ ^[a-zA-Z0-9_-]{1,32}$ || ! "$key" =~ ^[a-fA-F0-9]{32}$ ]]; then
+            log_warn "跳过格式无效的密钥记录"
+            skipped=$((skipped + 1))
+            continue
+        fi
 
         local created enabled max_conns max_ips quota expires notes ad_tag
         if [ "$col3" = "true" ] || [ "$col3" = "false" ]; then
@@ -3808,6 +3860,15 @@ _secret_import_locked() {
             ad_tag="$col10"
         fi
 
+        if [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then expires+="T23:59:59Z"; fi
+        if ! [[ "$enabled" =~ ^(true|false)$ && "${max_conns:-0}" =~ ^[0-9]+$ &&
+                "${max_ips:-0}" =~ ^[0-9]+$ && "${quota:-0}" =~ ^[0-9]+$ &&
+                "${expires:-0}" =~ ^(0|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2}))$ &&
+                "$ad_tag" =~ ^([a-fA-F0-9]{32})?$ ]]; then
+            log_warn "跳过限制字段无效的密钥 $label"
+            skipped=$((skipped + 1))
+            continue
+        fi
         SECRETS_LABELS+=("$label")
         SECRETS_KEYS+=("$key")
         SECRETS_CREATED+=("$created")
@@ -3819,13 +3880,13 @@ _secret_import_locked() {
         SECRETS_NOTES+=("${notes:-}")
         SECRETS_AD_TAGS+=("${ad_tag:-}")
         added=$((added + 1))
-    done < <(sed 's/,/|/g' "$file" 2>/dev/null || cat "$file")
+    done < "$file" || return 1
 
     if [ "${added:-0}" -gt 0 ]; then
         save_secrets || return 1
         reload_proxy_config || return 1
     fi
-    log_success "已导入 ${added} 个密钥（跳过 ${skipped} 个重复项）"
+    log_success "已导入 ${added} 个密钥（跳过 ${skipped} 个重复或格式无效的条目）"
 }
 
 # Show live active connections per user
@@ -3894,6 +3955,10 @@ show_connections() {
 
 # Disable all expired secrets
 secret_disable_expired() {
+    ipqos_locked _secret_change_locked _secret_disable_expired_locked "$@"
+}
+
+_secret_disable_expired_locked() {
     local now_epoch disabled=0 _disabled_list=""
     now_epoch=$(date +%s)
 
@@ -3910,7 +3975,7 @@ secret_disable_expired() {
         if [ "$exp_epoch" -le "$now_epoch" ]; then
             SECRETS_ENABLED[$i]="false"
             disabled=$((disabled + 1))
-            _disabled_list+="${_disabled_list:+\n}  • *$(_esc "${SECRETS_LABELS[$i]}")* (exp: ${exp%%T*})"
+            _disabled_list+="${_disabled_list:+\n}  • *$(escape_md "${SECRETS_LABELS[$i]}")* (到期日 ${exp%%T*})"
             log_info "已禁用过期密钥：${SECRETS_LABELS[$i]}（到期日 ${exp%%T*}）"
         fi
     done
@@ -3919,7 +3984,7 @@ secret_disable_expired() {
         save_secrets || return 1
         reload_proxy_config || return 1
         if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
-            tg_send "⏳ *已停用过期密钥*\n\n已自动禁用 ${disabled} 个超过到期日期的用户密钥：\n${_disabled_list}"
+            telegram_send_message "⏳ *已停用过期密钥*\n\n已自动禁用 ${disabled} 个超过到期日期的用户密钥：\n${_disabled_list}" || true
         fi
         log_success "已禁用 ${disabled} 个过期密钥"
     else
@@ -3929,6 +3994,10 @@ secret_disable_expired() {
 
 # Extend a secret's expiry by N days
 secret_extend() {
+    ipqos_locked _secret_change_locked _secret_extend_locked "$@"
+}
+
+_secret_extend_locked() {
     local label="$1" days="$2"
     [ -z "$label" ] || [ -z "$days" ] && { log_error "用法： mtproxymax secret extend <label> <days>"; return 1; }
     [[ "$days" =~ ^[0-9]+$ ]] && [ "$days" -gt 0 ] || { log_error "天数必须是正数"; return 1; }
@@ -3940,7 +4009,7 @@ secret_extend() {
     [ "${idx:--1}" -eq -1 ] && { log_error "密钥 '${label}' 未找到"; return 1; }
 
     local exp="${SECRETS_EXPIRES[$idx]:-0}"
-    local base_epoch
+    local base_epoch was_expired=false
     if [ "$exp" = "0" ]; then
         # No expiry set — extend from now
         base_epoch=$(date +%s)
@@ -3948,7 +4017,8 @@ secret_extend() {
         base_epoch=$(_iso_to_epoch "$exp")
         # If already expired, extend from now instead of the past date
         local now_epoch; now_epoch=$(date +%s)
-        [ "$base_epoch" -le "$now_epoch" ] && base_epoch=$now_epoch
+        [ "$base_epoch" -gt 0 ] || { log_error "到期时间无效：$exp"; return 1; }
+        if [ "$base_epoch" -le "$now_epoch" ]; then was_expired=true; base_epoch=$now_epoch; fi
     fi
 
     local new_epoch=$((base_epoch + days * 86400))
@@ -3959,7 +4029,7 @@ secret_extend() {
 
     SECRETS_EXPIRES[$idx]="$new_date"
     # Re-enable if it was disabled due to expiry
-    [ "${SECRETS_ENABLED[$idx]}" = "false" ] && SECRETS_ENABLED[$idx]="true"
+    if $was_expired; then SECRETS_ENABLED[$idx]="true"; fi
     save_secrets || return 1
     reload_proxy_config || return 1
     log_success "密钥 '${label}' 已延长 ${days} 天 → ${new_date%%T*}"
@@ -3983,10 +4053,12 @@ secret_stats() {
             /^telemt_user_octets_from_client_total\{/   { u=lbl($0,"user"); if(u) rx[u]+=$NF }
             /^telemt_user_octets_to_client_total\{/     { u=lbl($0,"user"); if(u) tx[u]+=$NF }
             /^telemt_user_unique_ips_current\{/   { u=lbl($0,"user"); if(u) ip[u]+=$NF }
-            END { for (u in uc) printf "%s|%.0f|%.0f|%.0f|%.0f\n", u, uc[u]+0, rx[u]+0, tx[u]+0, ip[u]+0 }
+            END { for (u in uc) users[u]=1; for (u in rx) users[u]=1; for (u in tx) users[u]=1; for (u in ip) users[u]=1
+                  for (u in users) printf "%s|%.0f|%.0f|%.0f|%.0f\n", u, uc[u]+0, rx[u]+0, tx[u]+0, ip[u]+0 }
         ')
     fi
 
+    _load_all_cumulative_user_stats 2>/dev/null || true
     draw_header "用户统计"
     echo ""
     printf "  ${BOLD}%-14s %5s %6s %10s %10s %6s %8s %10s${NC}\n" "LABEL" "CONNS" "IPs" "DOWN" "UP" "QUOTA" "USED" "EXPIRES"
@@ -4003,7 +4075,7 @@ secret_stats() {
         # Live metrics for this user
         local conns=0 rx=0 tx=0 ips=0
         if [ -n "$parsed" ]; then
-            local line; line=$(echo "$parsed" | grep "^${label}|" | head -1)
+            local line; line=$(echo "$parsed" | grep -m1 "^${label}|" || true)
             if [ -n "$line" ]; then
                 IFS='|' read -r _ conns rx tx ips <<< "$line"
             fi
@@ -4013,7 +4085,8 @@ secret_stats() {
         local quota_str="${DIM}—${NC}" used_str="${DIM}—${NC}"
         if [ "$quota" != "0" ] && [ "$quota" -gt 0 ] 2>/dev/null; then
             quota_str=$(format_bytes "$quota")
-            local total_bytes=$((rx + tx))
+            local ci=${_batch_cum_in[$label]:-$rx} co=${_batch_cum_out[$label]:-$tx}
+            local total_bytes=$((ci + co))
             local pct=$(awk -v b="$total_bytes" -v q="$quota" 'BEGIN {printf "%.0f", (q>0 ? b/q*100 : 0)}')
             [ "$pct" -ge 80 ] 2>/dev/null && used_str="${YELLOW}${pct}%${NC}" || used_str="${pct}%"
         fi
@@ -4023,7 +4096,9 @@ secret_stats() {
         if [ "$exp" != "0" ]; then
             local exp_epoch; exp_epoch=$(_iso_to_epoch "$exp")
             local days_left=$(( (exp_epoch - now_epoch) / 86400 ))
-            if [ "${days_left:-0}" -lt 0 ]; then
+            if [ "$exp_epoch" -le 0 ]; then
+                exp_str="未知"
+            elif [ "$exp_epoch" -le "$now_epoch" ]; then
                 exp_str="${RED}expired${NC}"
             elif [ "${days_left:-0}" -le 3 ]; then
                 exp_str="${YELLOW}${days_left}d${NC}"
@@ -4040,6 +4115,7 @@ secret_stats() {
 
 # Sort secrets by field
 secret_sort() {
+    [ "${#SECRETS_LABELS[@]}" -gt 0 ] || return 0
     local idx
     local field="${1:-traffic}"
     _load_all_cumulative_user_stats 2>/dev/null
@@ -4358,12 +4434,15 @@ secret_info() {
 
 # Bulk export all proxy links to file
 secret_generate_links() {
-    local fmt="${1:-txt}" outfile="${2:-}"
+    local fmt="${1#--}" outfile="${2:-}" tmp
+    fmt=${fmt:-txt}
     local server_ip; server_ip=$(get_public_ip)
     [ -z "$server_ip" ] && { log_error "无法检测服务器 IP"; return 1; }
 
     if [ "$fmt" = "html" ]; then
         [ -z "$outfile" ] && outfile="$(get_export_dir)/mtproxymax-links-$(date +%Y%m%d).html"
+        mkdir -p "$(dirname "$outfile")" || return 1
+        tmp=$(_mktemp "$(dirname "$outfile")") || return 1
         {
             echo "<html lang='zh-CN'><head><meta charset='utf-8'><title>MTProxyMax 代理链接</title>"
             echo "<style>body{font-family:monospace;background:#1a1a2e;color:#e0e0e0;padding:20px}a{color:#4fc3f7}.user{margin:20px 0;padding:15px;border:1px solid #333;border-radius:8px}img{margin:10px 0}</style></head><body>"
@@ -4383,9 +4462,11 @@ secret_generate_links() {
                 echo "<div class='user'><h2>${label}</h2><a href='${link}'>${link}</a>${qr_tag}</div>"
             done
             echo "</body></html>"
-        } > "$outfile"
+        } > "$tmp" || { rm -f "$tmp"; return 1; }
     else
         [ -z "$outfile" ] && outfile="$(get_export_dir)/mtproxymax-links-$(date +%Y%m%d).txt"
+        mkdir -p "$(dirname "$outfile")" || return 1
+        tmp=$(_mktemp "$(dirname "$outfile")") || return 1
         {
             echo "# MTProxyMax 代理链接 — $(date -u '+%Y-%m-%d %H:%M UTC')"
             echo ""
@@ -4398,9 +4479,9 @@ secret_generate_links() {
                 echo "  tg://proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${fs}"
                 echo ""
             done
-        } > "$outfile"
+        } > "$tmp" || { rm -f "$tmp"; return 1; }
     fi
-    chmod 600 "$outfile" 2>/dev/null || true
+    [ ! -d "$outfile" ] && mv -f "$tmp" "$outfile" || { rm -f "$tmp"; return 1; }
     log_success "链接已导出到 ${outfile}"
 }
 
@@ -4542,6 +4623,7 @@ secret_archive_list() {
 secret_top() {
     local uname conns rx tx total
     local field="${1:-traffic}" count="${2:-5}"
+    [[ "$count" =~ ^[1-9][0-9]*$ ]] || { log_error "排名数量必须为正整数"; return 1; }
     local m; m=$(_fetch_metrics 2>/dev/null) || { log_error "指标不可用"; return 1; }
 
     local parsed
@@ -4550,7 +4632,8 @@ secret_top() {
         /^telemt_user_connections_current\{/  { u=lbl($0,"user"); if(u) uc[u]+=$NF }
         /^telemt_user_octets_from_client_total\{/   { u=lbl($0,"user"); if(u) rx[u]+=$NF }
         /^telemt_user_octets_to_client_total\{/     { u=lbl($0,"user"); if(u) tx[u]+=$NF }
-        END { for(u in uc) printf "%s|%.0f|%.0f|%.0f\n", u, uc[u]+0, rx[u]+0, tx[u]+0 }
+        END { for (u in uc) users[u]=1; for (u in rx) users[u]=1; for (u in tx) users[u]=1
+              for(u in users) printf "%s|%.0f|%.0f|%.0f\n", u, uc[u]+0, rx[u]+0, tx[u]+0 }
     ')
 
     echo ""
@@ -4558,7 +4641,7 @@ secret_top() {
         traffic|t)
             draw_header "流量排名前 ${count}"
             echo ""
-            echo "$parsed" | awk -F'|' '{printf "%s|%.0f\n", $0, $3+$4}' | sort -t'|' -k5 -rn | head -n "$count" | \
+            echo "$parsed" | awk -F'|' '{printf "%s|%.0f\n", $0, $3+$4}' | sort -t'|' -k5 -rn | awk -v n="$count" 'NR<=n' | \
             while IFS='|' read -r uname conns rx tx total; do
                 printf "  %-16s  ${SYM_DOWN} %-10s  ${SYM_UP} %-10s  (total: %s)\n" "$uname" "$(format_bytes "$rx")" "$(format_bytes "$tx")" "$(format_bytes "$total")"
             done
@@ -4566,7 +4649,7 @@ secret_top() {
         conns|c)
             draw_header "连接数排名前 ${count}"
             echo ""
-            echo "$parsed" | sort -t'|' -k2 -rn | head -n "$count" | \
+            echo "$parsed" | sort -t'|' -k2 -rn | awk -v n="$count" 'NR<=n' | \
             while IFS='|' read -r uname conns rx tx; do
                 printf "  %-16s  %s 个活跃连接\n" "$uname" "$conns"
             done
@@ -4640,22 +4723,21 @@ secret_sub() {
 
 # Export users as JSON
 secret_export_json() {
-    local json="[\n" i first=true
+    local i first=true exp_raw exp_epoch enabled
+    printf '[\n'
     for i in "${!SECRETS_LABELS[@]}"; do
-        if [ "$first" = "true" ]; then first=false; else json="${json},\n"; fi
-        local enabled_bool=true
-        [ "${SECRETS_ENABLED[$i]}" = "false" ] && enabled_bool=false
-        local exp_raw="${SECRETS_EXPIRES[$i]:-0}"
-        local exp_epoch=0
-        [ "$exp_raw" != "0" ] && exp_epoch=$(_iso_to_epoch "$exp_raw")
-        local notes_clean="${SECRETS_NOTES[$i]:-}"
-        notes_clean="${notes_clean//\"/\\\"}"
-        local adtag_clean="${SECRETS_AD_TAGS[$i]:-}"
-        adtag_clean="${adtag_clean//\"/\\\"}"
-        json="${json}  {\"label\": \"${SECRETS_LABELS[$i]}\", \"key\": \"${SECRETS_KEYS[$i]}\", \"enabled\": ${enabled_bool}, \"max_conns\": ${SECRETS_MAX_CONNS[$i]:-0}, \"max_ips\": ${SECRETS_MAX_IPS[$i]:-0}, \"quota_bytes\": ${SECRETS_QUOTA[$i]:-0}, \"expires_iso\": \"${exp_raw}\", \"expires_epoch\": ${exp_epoch}, \"notes\": \"${notes_clean}\", \"ad_tag\": \"${adtag_clean}\"}"
+        if $first; then first=false; else printf ',\n'; fi
+        enabled=true
+        [ "${SECRETS_ENABLED[$i]}" = false ] && enabled=false
+        exp_raw="${SECRETS_EXPIRES[$i]:-0}"
+        exp_epoch=0
+        [ "$exp_raw" = 0 ] || exp_epoch=$(_iso_to_epoch "$exp_raw")
+        printf '  {"label": "%s", "key": "%s", "enabled": %s, "max_conns": %s, "max_ips": %s, "quota_bytes": %s, "expires_iso": "%s", "expires_epoch": %s, "notes": "%s", "ad_tag": "%s"}' \
+            "${SECRETS_LABELS[$i]}" "${SECRETS_KEYS[$i]}" "$enabled" "${SECRETS_MAX_CONNS[$i]:-0}" \
+            "${SECRETS_MAX_IPS[$i]:-0}" "${SECRETS_QUOTA[$i]:-0}" "$exp_raw" "$exp_epoch" \
+            "$(_json_escape "${SECRETS_NOTES[$i]:-}")" "$(_json_escape "${SECRETS_AD_TAGS[$i]:-}")"
     done
-    json="${json}\n]\n"
-    printf "%b" "$json"
+    printf '\n]\n'
 }
 
 # Rename secret labels by prefix
@@ -4789,6 +4871,10 @@ _restore_directories() {
         [ -e "$src/$base" ] || continue
         [ -d "$src/$base" ] && [ ! -L "$src/$base" ] || return 1
         cp -a "$src/$base" "$snapshot/new/" || { log_error "准备 $base 目录失败"; return 1; }
+        if [ "$dir" = "$STATS_DIR" ]; then
+            echo flush > "$snapshot/new/$base/.traffic_reset_pending" || return 1
+            restoring_traffic=true
+        fi
     done
     for dir in "$@"; do
         base=${dir##*/}
@@ -4817,7 +4903,7 @@ _rollback_directories() {
 }
 
 _restore_manager_config() {
-    local src="$1" snapshot port restoring_instances=true failed=false
+    local src="$1" snapshot port restoring_instances=true restoring_traffic=false failed=false
     shift
     local -a swapped_dirs=()
     local -A previous_instances=()
@@ -4853,10 +4939,11 @@ _apply_manager_config() {
         # A full legacy backup with no instance list represents a single proxy.
         [ -f "$src/${INSTANCES_FILE##*/}" ] || rm -f "$INSTANCES_FILE" || return 1
     fi
-    load_settings
     load_instances || return 1
     load_secrets || return 1
     ipqos_validate_labels || return 1
+    if [ "${restore_files_only:-false}" = true ]; then return 0; fi
+    load_settings
     local state
     state=$(_managed_state "$CONTAINER_NAME") || return 1
     if [ "$state" = running ]; then
@@ -4918,12 +5005,13 @@ secret_set_tags() {
     local label="$1" tags="$2"
     [ -z "$label" ] && { log_error "用法： secret_set_tags <label> <tags>"; return 1; }
     mkdir -p "$INSTALL_DIR"
-    touch "$_TAGS_FILE"; chmod 600 "$_TAGS_FILE"
-    local tmp; tmp=$(_mktemp) || return 1
-    grep -v "^${label}|" "$_TAGS_FILE" > "$tmp" 2>/dev/null || true
-    [ -n "$tags" ] && echo "${label}|${tags}" >> "$tmp"
-    mv "$tmp" "$_TAGS_FILE"
-    chmod 600 "$_TAGS_FILE"
+    [[ "$label" =~ ^[a-zA-Z0-9_-]+$ && "$tags" != *[$'\r\n|']* ]] || return 1
+    local tmp; tmp=$(_mktemp "$INSTALL_DIR") || return 1
+    if [ -f "$_TAGS_FILE" ]; then
+        awk -F'|' -v name="$label" '$1!=name' "$_TAGS_FILE" > "$tmp" || { rm -f "$tmp"; return 1; }
+    fi
+    if [ -n "$tags" ]; then printf '%s|%s\n' "$label" "$tags" >> "$tmp" || { rm -f "$tmp"; return 1; }; fi
+    mv -f "$tmp" "$_TAGS_FILE" || { rm -f "$tmp"; return 1; }
 }
 
 secret_tag() {
@@ -4942,14 +5030,14 @@ secret_tag() {
     local _clean; _clean=$(echo "$new_tags" | tr '[:upper:]' '[:lower:]' | tr -s ' ' ',' | sed 's/[^a-z0-9_,-]//g;s/,,*/,/g;s/^,//;s/,$//')
     [ -z "$_clean" ] && { log_error "清理后没有有效标签"; return 1; }
 
-    secret_set_tags "$label" "$_clean"
+    secret_set_tags "$label" "$_clean" || return 1
     log_success "'${label}' 的标签：${_clean}"
 }
 
 secret_untag() {
     local label="$1"
     [ -z "$label" ] && { log_error "用法： mtproxymax secret untag <label>"; return 1; }
-    secret_set_tags "$label" ""
+    secret_set_tags "$label" "" || return 1
     log_success "已清除 '${label}' 的标签"
 }
 
@@ -5123,7 +5211,7 @@ secret_logs() {
     echo ""
     draw_header "活动记录：${label}"
     echo ""
-    local matches; matches=$(grep -F " ${label}: " "$CONNECTION_LOG" | tail -n "$lines")
+    local matches; matches=$(grep -F " ${label}: " "$CONNECTION_LOG" | tail -n "$lines" || true)
     if [ -z "$matches" ]; then
         echo -e "  ${DIM}没有记录 '${label}' 的活动${NC}"
     else
@@ -5134,26 +5222,103 @@ secret_logs() {
 
 # ── 服务器 migration: export/import ──
 MIGRATION_FILES=("$SETTINGS_FILE" "$SECRETS_FILE" "$IP_RATES_FILE" "$UPSTREAMS_FILE" "$INSTANCES_FILE" "$_TAGS_FILE" "${INSTALL_DIR}/secrets_archive.conf" "$BANLIST_FILE" "$SPEED_LIMITS_FILE" "$FLEET_FILE" "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE" "${INSTALL_DIR}/pools.conf" "${INSTALL_DIR}/calendar.conf" "${INSTALL_DIR}/webhooks.conf" "${INSTALL_DIR}/geofence.conf" "${INSTALL_DIR}/decoy.conf" "${INSTALL_DIR}/failover.conf" "${INSTALL_DIR}/eco_mode.conf" "$VOUCHERS_FILE" "$ADMINS_FILE")
+MIGRATION_FILES+=("${INSTALL_DIR}/templates.conf" "${INSTALL_DIR}/tunings.conf" "${INSTALL_DIR}/secrets_quota_reset.conf")
+
+# Publish only a complete file. ln is atomic even across competing exporters.
+_publish_archive() {
+    local file="$1" stem="$2" ext="$3" out="$2$3" seq=0
+    chmod 600 "$file" || return 1
+    until [ ! -d "$out" ] && ln -- "$file" "$out" 2>/dev/null; do
+        if [ ! -e "$out" ] && [ ! -L "$out" ]; then
+            log_error "无法发布归档 $out"
+            return 1
+        fi
+        seq=$((seq + 1))
+        out="$stem-$seq$ext"
+    done
+    printf '%s\n' "$out"
+}
+
+_archive_checksums() (
+    set -o pipefail
+    cd "$1" || return 1
+    export LC_ALL=C
+    find . -type f ! -path './SHA256SUMS' -exec sha256sum {} + | sort
+)
+
+# Only accept regular files and directories, including legacy ./-prefixed names.
+_extract_archive() (
+    set -o pipefail
+    local archive="$1" dest="$2" manifest
+    if ! tar -tzf "$archive" | awk '
+        { sub(/^(\.\/)+/, ""); sub(/\/$/, "") }
+        /^\// || /(^|\/)\.\.($|\/)/ || /\/\// || /\/\.($|\/)/ || seen[$0]++ { bad=1 }
+        END { exit (bad || !NR) }' ||
+       ! LC_ALL=C tar -tvzf "$archive" | awk '!/^[-d]/ {bad=1} END {exit bad}' ||
+       ! tar -xzf "$archive" -C "$dest"; then
+        log_error "归档无效，或包含不支持的文件类型和路径"
+        return 1
+    fi
+    if [ -e "$dest/SHA256SUMS" ]; then
+        manifest="$dest/SHA256SUMS"
+        if [ ! -s "$manifest" ] || ! _archive_checksums "$dest" | cmp -s - "$manifest"; then
+            log_error "备份文件校验失败，已取消恢复"
+            return 1
+        fi
+    fi
+)
+
+# Capture the manager database and its QoS sidecar under the same write lock.
+_archive_config() (
+    umask 077
+    local kind="$1" stem="$2" explicit="${3:-}" tmp archive="" dir output f
+    tmp=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$tmp"; [ -z "$archive" ] || rm -f -- "$archive"' EXIT
+    dir=$(dirname "$stem") || return 1
+    mkdir -p "$dir" || return 1
+    local -a files=("${MIGRATION_FILES[@]}" "$INSTALL_DIR/connection.log")
+    _snapshot_files "$tmp" "${files[@]}" || return 1
+    for f in "$PROFILES_DIR" "$SSL_DIR" "$FLEET_DATA_DIR" "$STATS_DIR"; do
+        [ -d "$f" ] || continue
+        if [ "$f" = "$STATS_DIR" ]; then
+            { _lock_fd 9 && cp -a "$f" "$tmp/"; } 9>"$f/.traffic.lock" || return 1
+        else
+            cp -a "$f" "$tmp/" || return 1
+        fi
+    done
+    find "$tmp" -name '*.lock' -type f -exec rm -f -- {} + || return 1
+    local unsupported
+    unsupported=$(find "$tmp" ! -type d ! -type f -print) || return 1
+    if [ -n "$unsupported" ]; then
+        log_error "归档目录含非普通文件，已取消备份"
+        return 1
+    fi
+    if [ "$kind" = backup ]; then
+        [ -s "$tmp/settings.conf" ] || { log_error "缺少有效的 settings.conf"; return 1; }
+        printf 'version=%s\ndate=%s\nhostname=%s\n' "$VERSION" "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" \
+            "$(hostname 2>/dev/null || echo unknown)" > "$tmp/backup_meta.txt" || return 1
+    else
+        echo "v$VERSION" > "$tmp/MIGRATE_VERSION" || return 1
+    fi
+    _archive_checksums "$tmp" > "$tmp/SHA256SUMS" || return 1
+    archive=$(_mktemp "$dir") || return 1
+    local -a entries=("$tmp"/*)
+    tar -czf "$archive" -C "$tmp" "${entries[@]##*/}" && tar -tzf "$archive" >/dev/null ||
+        { log_error "创建归档失败"; return 1; }
+    if [ -n "$explicit" ]; then
+        [ ! -d "$explicit" ] && mv -f "$archive" "$explicit" || return 1
+        output="$explicit"
+    else
+        output=$(_publish_archive "$archive" "$stem" .tar.gz) || return 1
+    fi
+    printf '%s\n' "$output"
+)
 
 migrate_export() {
-    local f
-    local out="${1:-$(get_export_dir)/mtproxymax-migrate-$(date +%Y%m%d-%H%M%S).tar.gz}"
-    local tmp; tmp=$(mktemp -d) || { log_error "无法创建临时目录"; return 1; }
-    _TEMP_FILES+=("$tmp")
-    local count=0
-    for f in "${MIGRATION_FILES[@]}"; do
-        [ -f "$f" ] && { cp "$f" "$tmp/$(basename "$f")" 2>/dev/null && count=$((count + 1)); }
-    done
-    # Also include profiles/ and v1.4 directories if present
-    [ -d "${INSTALL_DIR}/profiles" ] && cp -r "${INSTALL_DIR}/profiles" "$tmp/" 2>/dev/null
-    [ -d "$SSL_DIR" ] && cp -r "$SSL_DIR" "$tmp/" 2>/dev/null
-    [ -d "$FLEET_DATA_DIR" ] && cp -r "$FLEET_DATA_DIR" "$tmp/" 2>/dev/null
-    [ -d "$STATS_DIR" ] && cp -r "$STATS_DIR" "$tmp/" 2>/dev/null
-    [ -f "${INSTALL_DIR}/connection.log" ] && cp "${INSTALL_DIR}/connection.log" "$tmp/" 2>/dev/null
-    echo "v${VERSION}" > "$tmp/MIGRATE_VERSION"
-    tar -czf "$out" -C "$tmp" . 2>/dev/null && log_success "已将 ${count} 个文件导出到 ${out}" || { log_error "导出失败"; rm -rf "$tmp"; return 1; }
-    rm -rf "$tmp"
-    chmod 600 "$out"
+    local out stem
+    stem="${1:-$(get_export_dir)/mtproxymax-migrate-$(date +%Y%m%d-%H%M%S)}"
+    out=$(ipqos_locked _archive_config migrate "$stem" "${1:-}") || return 1
+    log_success "配置已导出到 $out"
 }
 
 migrate_import() {
@@ -5162,41 +5327,37 @@ migrate_import() {
 }
 
 _migrate_import_locked() {
-    local file="$1"
-    [ -z "$file" ] && { log_error "用法： mtproxymax migrate import <file.tar.gz>"; return 1; }
-    [ -f "$file" ] || { log_error "File 未找到: ${file}"; return 1; }
-
-    # Backup current state before overwriting
-    local backup_before="${BACKUP_DIR}/pre-migrate-$(date +%s).tar.gz"
-    mkdir -p "$BACKUP_DIR"
-    migrate_export "$backup_before" 2>/dev/null || return 1
-    log_info "当前状态已备份到：${backup_before}"
-
-    local tmp; tmp=$(mktemp -d) || { log_error "无法创建临时目录"; return 1; }
-    _TEMP_FILES+=("$tmp")
-    tar -xzf "$file" -C "$tmp" 2>/dev/null || { log_error "归档文件无效"; rm -rf "$tmp"; return 1; }
-
-    _restore_manager_config "$tmp" "$PROFILES_DIR" "$SSL_DIR" || { rm -rf "$tmp"; return 1; }
-    [ -d "${tmp}/fleet_data" ] && { rm -rf "$FLEET_DATA_DIR"; cp -r "${tmp}/fleet_data" "$FLEET_DATA_DIR" 2>/dev/null; }
-    [ -d "${tmp}/relay_stats" ] && { rm -rf "$STATS_DIR"; cp -r "${tmp}/relay_stats" "$STATS_DIR" 2>/dev/null; }
-    [ -f "${tmp}/connection.log" ] && cp "${tmp}/connection.log" "${INSTALL_DIR}/connection.log" 2>/dev/null
-
+    local file="$1" tmp before rc=0
+    [ -f "$file" ] || { log_error "未找到迁移归档 $file"; return 1; }
+    tmp=$(mktemp -d) || return 1
+    if ! _extract_archive "$file" "$tmp" ||
+       { [ ! -f "$tmp/settings.conf" ] && [ ! -f "$tmp/secrets.conf" ]; }; then
+        log_error "迁移归档无效"
+        rm -rf "$tmp"
+        return 1
+    fi
+    before=$(_archive_config migrate "$BACKUP_DIR/pre-migrate-$(date +%s)") ||
+        { rm -rf "$tmp"; return 1; }
+    log_info "当前状态已备份到 $before"
+    local -a MIGRATION_FILES=("${MIGRATION_FILES[@]}" "$INSTALL_DIR/connection.log")
+    _restore_manager_config "$tmp" "$PROFILES_DIR" "$SSL_DIR" "$FLEET_DATA_DIR" "$STATS_DIR" || rc=1
     rm -rf "$tmp"
+    [ "$rc" = 0 ] || return 1
     log_success "已导入 $file"
 }
 
 # ── Encrypted backups (openssl AES-256) ──
-backup_create_encrypted() {
+backup_create_encrypted() (
+    umask 077
     check_root
     command -v openssl &>/dev/null || { log_error "加密备份需要 openssl"; return 1; }
 
-    mkdir -p "$BACKUP_DIR"
-    local ts; ts=$(date +%Y%m%d-%H%M%S)
-    local plain="${BACKUP_DIR}/mtproxymax-${ts}.tar.gz"
-    local enc="${plain}.enc"
-
-    migrate_export "$plain" >/dev/null || { log_error "备份导出失败"; return 1; }
-
+    mkdir -p "$BACKUP_DIR" || return 1
+    local work plain enc published
+    work=$(mktemp -d "$BACKUP_DIR/.encrypt.XXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    plain="$work/backup.tar.gz"
+    enc="$plain.enc"
     local pw1 pw2
     echo -en "  ${BOLD}加密密码：${NC} "
     read -rs pw1; echo ""
@@ -5215,12 +5376,14 @@ backup_create_encrypted() {
         return 1
     fi
 
+    migrate_export "$plain" >/dev/null || { log_error "备份导出失败"; return 1; }
     # Encrypt with AES-256-CBC + PBKDF2 (password via env to avoid exposing in process list)
     local _rc=0
     MTPMXPW="$pw1" openssl enc -aes-256-cbc -salt -pbkdf2 -iter 100000 -in "$plain" -out "$enc" -pass env:MTPMXPW 2>/dev/null || _rc=1
     unset pw1 pw2 MTPMXPW
     if [ "$_rc" -eq 0 ]; then
-        chmod 600 "$enc"
+        published=$(_publish_archive "$enc" "$BACKUP_DIR/mtproxymax-$(date +%Y%m%d-%H%M%S)" .tar.gz.enc) || return 1
+        enc="$published"
         rm -f "$plain"
         log_success "加密备份已保存：${enc}"
         backup_cloud_push "$enc" 2>/dev/null || true
@@ -5230,9 +5393,9 @@ backup_create_encrypted() {
         rm -f "$plain" "$enc"
         return 1
     fi
-}
+)
 
-backup_restore_encrypted() {
+backup_restore_encrypted() (
     check_root
     local file="$1"
     [ -z "$file" ] && { log_error "用法： mtproxymax backup restore-encrypted <file.tar.gz.enc>"; return 1; }
@@ -5244,18 +5407,19 @@ backup_restore_encrypted() {
     read -rs pw; echo ""
     mkdir -p "$BACKUP_DIR"
     local plain; plain=$(_mktemp "${BACKUP_DIR}") || return 1
+    trap 'rm -f -- "$plain"' EXIT
     local _rc=0
     MTPMXPW="$pw" openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -in "$file" -out "$plain" -pass env:MTPMXPW 2>/dev/null || _rc=1
     unset pw MTPMXPW
     if [ "$_rc" -eq 0 ]; then
-        migrate_import "$plain"
+        migrate_import "$plain" || return 1
         rm -f "$plain"
     else
         log_error "解密失败（密码是否正确？）"
         rm -f "$plain"
         return 1
     fi
-}
+)
 
 # ── Comprehensive server info ──
 show_server_info() {
@@ -5586,6 +5750,7 @@ _get_secret_idx() {
 secret_rotate_all() {
     check_root
     local dry_run="${1:-false}"
+    [ "$dry_run" = "--dry-run" ] && dry_run=true
 
     [ ${#SECRETS_LABELS[@]} -eq 0 ] && { log_info "没有可轮换的密钥"; return 0; }
 
@@ -6418,7 +6583,8 @@ run_clamp_mss() {
             if [ "${STEALTH_MSS_CLAMP:-false}" = "true" ]; then
                 echo -e "     状态：${GREEN}已启用${NC}（正在为端口 ${PROXY_PORT} 调整 MSS）"
                 if command -v iptables >/dev/null 2>&1; then
-                    local _rule_cnt; _rule_cnt=$(iptables -t mangle -S 2>/dev/null | grep -c "mtproxymax_mss" || echo 0)
+                    local _rule_cnt; _rule_cnt=$(iptables -t mangle -S 2>/dev/null | grep -c "mtproxymax_mss" || true)
+                    [[ "$_rule_cnt" =~ ^[0-9]+$ ]] || _rule_cnt=0
                     echo -e "     内核钩子：${CYAN}${_rule_cnt} 条 Netfilter 规则已在 FORWARD、OUTPUT 和 POSTROUTING 链中生效${NC}"
                 fi
             else
@@ -6624,7 +6790,8 @@ run_dpi_inspect() {
     if [ "${STEALTH_MSS_CLAMP:-false}" = "true" ]; then
         local mss_rules=0
         if command -v iptables >/dev/null 2>&1; then
-            mss_rules=$(iptables -t mangle -S 2>/dev/null | grep -c "mtproxymax_mss" || echo 0)
+            mss_rules=$(iptables -t mangle -S 2>/dev/null | grep -c "mtproxymax_mss" || true)
+            [[ "$mss_rules" =~ ^[0-9]+$ ]] || mss_rules=0
         fi
         if [ "$mss_rules" -gt 0 ] 2>/dev/null; then
             echo -e "${GREEN}已启用（${mss_rules} 个内核钩子生效）${NC}"
@@ -7326,7 +7493,7 @@ _snapshot_restore_locked() {
     # Reuse the profile restore path but only for files included in snapshots.
     local -a MIGRATION_FILES=("${snapshot_files[@]}")
     src=$(mktemp -d "$INSTALL_DIR/.snapshot.XXXXXX") || return 1
-    if ! tar -xzf "$target" -C "$src"; then
+    if ! _extract_archive "$target" "$src"; then
         log_error "无法解压快照"
         rc=1
     else
@@ -7338,7 +7505,8 @@ _snapshot_restore_locked() {
 
 run_snapshot() {
     local -a snapshot_files=("$SETTINGS_FILE" "$SECRETS_FILE" "$IP_RATES_FILE" "$INSTANCES_FILE"
-        "$UPSTREAMS_FILE" "$_TUNE_FILE" "$BANLIST_FILE" "$SPEED_LIMITS_FILE" "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE")
+        "$UPSTREAMS_FILE" "$_TUNE_FILE" "$_TEMPLATES_FILE" "$_QUOTA_RESET_FILE"
+        "$BANLIST_FILE" "$SPEED_LIMITS_FILE" "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE")
     local action="${1:-create}"
     local snap_dir="${INSTALL_DIR}/snapshots"
     mkdir -p "$snap_dir" && chmod 700 "$snap_dir" || return 1
@@ -8430,43 +8598,33 @@ run_chaos_test() {
     esac
 }
 
-run_evacuate() {
-    local f
-    echo -e "\n  ── 🚑 ${BOLD}一键紧急服务器迁移与数据清理${NC} ──\n"
-    local target_ip="${1:-}" target_user="${2:-root}"
-    local conf_files=()
-    for f in secrets.conf secret_ip_limits.conf pools.conf calendar.conf webhooks.conf geofence.conf decoy.conf failover.conf eco_mode.conf settings.conf upstreams.conf; do
-        [ -f "${INSTALL_DIR}/$f" ] && conf_files+=("$f")
-    done
-    if [ -z "$target_ip" ]; then
-        echo -e "  ${BOLD}紧急迁移包生成器${NC}"
-        log_info "正在为所有密钥、配额池和配置创建加密便携备份归档..."
-        mkdir -p "${INSTALL_DIR}/evacuation" 2>/dev/null || true
-        local evac_file="${INSTALL_DIR}/evacuation/mtproxymax_evac_$(date +%Y%m%d_%H%M%S).tar.gz"
-        if [ ${#conf_files[@]} -gt 0 ]; then
-            tar -czf "$evac_file" -C "$INSTALL_DIR" "${conf_files[@]}" 2>/dev/null || true
-        fi
-        echo ""
-        log_success "紧急迁移归档已生成：${CYAN}${evac_file}${NC}"
-        echo -e "  ${DIM}要在新 VPS 上导入，请复制此归档并运行：tar -xzf <archive> -C /opt/mtproxymax${NC}\n"
-        echo -e "  ${BOLD}直接通过 SCP 传输的用法：${NC}mtproxymax evacuate <target_vps_ip> [user]${NC}\n"
-    else
+run_evacuate() (
+    umask 077
+    local f target_ip="${1:-}" target_user="${2:-root}" dir="$INSTALL_DIR/evacuation" tmp evac_file
+    local -a conf_files=()
+    if [ -n "$target_ip" ]; then
         check_root
-        log_info "正在向 ${target_user}@${target_ip} 发起紧急 SSH 直传..."
-        if command -v scp >/dev/null 2>&1; then
-            mkdir -p "${INSTALL_DIR}/evacuation" 2>/dev/null || true
-            local evac_file="${INSTALL_DIR}/evacuation/mtproxymax_evac_$(date +%Y%m%d_%H%M%S).tar.gz"
-            if [ ${#conf_files[@]} -gt 0 ]; then
-                tar -czf "$evac_file" -C "$INSTALL_DIR" "${conf_files[@]}" 2>/dev/null || true
-            fi
-            scp -o StrictHostKeyChecking=no "$evac_file" "${target_user}@${target_ip}:/tmp/" || { log_error "SCP 传输失败。"; return 1; }
-            log_success "紧急迁移归档已成功传输到 ${target_ip}:/tmp/！"
-        else
-            log_error "未找到 SCP 命令，请手动传输 ${INSTALL_DIR}/evacuation/ 中的归档。"
-            return 1
-        fi
+        command -v scp >/dev/null || { log_error "未找到 SCP 命令"; return 1; }
     fi
-}
+    mkdir -p "$dir" && chmod 700 "$dir" || return 1
+    tmp=$(_mktemp "$dir") || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    for f in secrets.conf secret_ip_limits.conf pools.conf calendar.conf webhooks.conf geofence.conf decoy.conf failover.conf eco_mode.conf settings.conf upstreams.conf templates.conf tunings.conf secrets_quota_reset.conf; do
+        [ -f "$INSTALL_DIR/$f" ] && conf_files+=("$f")
+    done
+    [ "${#conf_files[@]}" -gt 0 ] || { log_error "没有可迁移的配置"; return 1; }
+    ipqos_locked tar -czf "$tmp" -C "$INSTALL_DIR" "${conf_files[@]}" && tar -tzf "$tmp" >/dev/null ||
+        { log_error "紧急迁移归档创建失败"; return 1; }
+    evac_file=$(_publish_archive "$tmp" "$dir/mtproxymax_evac_$(date +%Y%m%d_%H%M%S)" .tar.gz) || return 1
+    log_success "紧急迁移归档已生成：$evac_file"
+    if [ -n "$target_ip" ]; then
+        scp -o StrictHostKeyChecking=accept-new "$evac_file" "${target_user}@${target_ip}:/tmp/" ||
+            { log_error "SCP 传输失败"; return 1; }
+        log_success "已传输至 ${target_ip} 的 /tmp/ 目录"
+    else
+        log_info "归档未加密，请妥善保管。可使用 mtproxymax evacuate <目标地址> [用户] 直接传输。"
+    fi
+)
 
 # ── Operations, Briefings & Onboarding Suite ───────────────────────────────────
 
@@ -8479,8 +8637,8 @@ run_backup_send_tg() {
     local target_file="${1:-}"
     if [ -z "$target_file" ]; then
         log_info "发送到 Telegram 前正在创建新备份..."
-        create_backup >/dev/null 2>&1
-        target_file=$(ls -t "${BACKUP_DIR:-${INSTALL_DIR}/backups}"/mtproxymax-*.tar.gz* 2>/dev/null | head -1)
+        target_file=$(create_backup) || return 1
+        target_file=${target_file##*$'\n'}
     fi
     if [ -z "$target_file" ] || [ ! -f "$target_file" ]; then
         log_error "未找到备份文件：${target_file}"
@@ -8493,6 +8651,7 @@ run_backup_send_tg() {
         log_success "备份归档已成功发送到 Telegram 聊天！"
     else
         log_error "无法通过 Telegram API 发送备份归档。"
+        return 1
     fi
 }
 
@@ -10443,7 +10602,7 @@ _stop_proxy_locked() {
     _stop_all_instances || return 1
     if [ "$state" = running ]; then
         # Flush traffic counters to disk before stopping
-        flush_traffic_to_disk 2>/dev/null
+        flush_traffic_to_disk || log_warn "停止代理前未能保存流量计数"
         # Prevent Docker from auto-restarting the container
         docker update --restart=no "$CONTAINER_NAME" &>/dev/null || true
         if docker stop --timeout 10 "$CONTAINER_NAME" >/dev/null && _confirm_stopped "$CONTAINER_NAME"; then
@@ -10606,6 +10765,7 @@ _reload_proxy_locked() {
 _iso_to_epoch() {
     local ts="$1"
     [ -z "$ts" ] && { echo "0"; return; }
+    [[ "$ts" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && ts+="T23:59:59Z"
     # Strip sub-second precision only, keep Z for UTC (e.g. 2026-03-03T10:00:00.123456789Z -> 2026-03-03T10:00:00Z)
     local ts_clean="${ts%%.*}"
     # Restore trailing Z only if stripping the fraction removed it. Doing this
@@ -12459,16 +12619,18 @@ telegram_history_cmd() {
             fi
             local cutoff=$(( $(date +%s) - ${TELEGRAM_HISTORY_RETENTION_DAYS:-7} * 86400 ))
             local f tmp
-            for f in "$dir/global.tsv" "$dir/users.tsv"; do
-                [ -f "$f" ] || continue
-                tmp=$(mktemp "$dir/.prune.XXXXXX") || continue
-                chmod 600 "$tmp"
-                if awk -F'|' -v c="$cutoff" '$1 + 0 >= c' "$f" > "$tmp"; then
-                    mv "$tmp" "$f" 2>/dev/null || rm -f "$tmp"
-                else
-                    rm -f "$tmp"
-                fi
-            done
+            {
+                _lock_fd 8 || { log_error "流量历史正忙"; return 1; }
+                for f in "$dir/global.tsv" "$dir/users.tsv"; do
+                    [ -f "$f" ] || continue
+                    tmp=$(mktemp "$dir/.prune.XXXXXX") || return 1
+                    if ! awk -F'|' -v c="$cutoff" '$1 + 0 >= c' "$f" > "$tmp" || ! mv "$tmp" "$f"; then
+                        rm -f "$tmp"
+                        log_error "清理流量历史失败"
+                        return 1
+                    fi
+                done
+            } 8>"$dir/.history.lock" || return 1
             echo -e "  ${GREEN}✓${NC} 已保留最近 ${TELEGRAM_HISTORY_RETENTION_DAYS:-7} 天的记录。"
             ;;
         reset)
@@ -12482,7 +12644,7 @@ telegram_history_cmd() {
                 echo -e "  ${DIM}已取消。${NC}"
                 return 0
             fi
-            rm -f "$dir/global.tsv" "$dir/users.tsv"
+            { _lock_fd 8 && rm -f "$dir/global.tsv" "$dir/users.tsv"; } 8>"$dir/.history.lock" || return 1
             echo -e "  ${GREEN}✓${NC} 已清除流量历史。"
             ;;
         *)
@@ -12502,20 +12664,20 @@ telegram_send_photo_file() {
     [ -s "$file" ] || return 1
 
     local label="${TELEGRAM_SERVER_LABEL:-MTProxyMax}"
-    [ -n "$caption" ] && caption="[${label}] ${caption}"
+    [ -n "$caption" ] && caption="[$(escape_md "$label")] ${caption}"
 
     local _cfg
     _cfg=$(_mktemp) || return 1
     printf 'url = "https://api.telegram.org/bot%s/sendPhoto"\n' "$token" > "$_cfg"
 
-    local rc=0
-    curl -s --max-time 30 -X POST \
+    local response rc=1
+    if response=$(curl -s --max-time 30 -X POST \
         -K "$_cfg" \
         -F "chat_id=${chat_id}" \
         -F "photo=@${file}" \
         --form-string "caption=${caption}" \
         --form-string "parse_mode=Markdown" \
-        >/dev/null 2>&1 || rc=$?
+        2>/dev/null) && [[ "$response" =~ \"ok\"[[:space:]]*:[[:space:]]*true ]]; then rc=0; fi
     rm -f "$_cfg"
     return $rc
 }
@@ -12592,12 +12754,12 @@ telegram_notify_proxy_started() {
         local full_secret
         full_secret=$(build_faketls_secret "${SECRETS_KEYS[$i]}")
         [ -z "$_first_secret" ] && _first_secret="$full_secret"
-        msg+="🏷 *${SECRETS_LABELS[$i]}*\n"
+        msg+="🏷 *$(escape_md "${SECRETS_LABELS[$i]}")*\n"
         msg+="🔗 [连接](https://t.me/proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${full_secret})\n"
         msg+="📡 \`${server_ip}:${PROXY_PORT}\` | 🔑 \`${full_secret}\`\n\n"
     done
 
-    msg+="📊 域名： ${PROXY_DOMAIN}\n"
+    msg+="📊 域名： $(escape_md "$PROXY_DOMAIN")\n"
     msg+="_点击上方链接或扫描二维码即可连接。_"
 
     telegram_send_message "$msg"
@@ -12747,22 +12909,19 @@ telegram_generate_service_script() {
 # MTProxyMax Telegram Bot Service
 # Auto-generated — do not edit manually
 
-INSTALL_DIR="/opt/mtproxymax"
+TELEGRAM_SCRIPT
+    printf 'INSTALL_DIR=%q\nVERSION=%q\n' "$INSTALL_DIR" "$VERSION" >> "$script_path" || return 1
+    cat >> "$script_path" << 'TELEGRAM_SCRIPT'
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
 SECRETS_FILE="${INSTALL_DIR}/secrets.conf"
 OFFSET_FILE="${INSTALL_DIR}/relay_stats/tg_offset"
 PID_FILE="${INSTALL_DIR}/mtproxymax-telegram.pid"
 
-# Source the main script functions
-SCRIPT_PATH="${INSTALL_DIR}/mtproxymax"
-VERSION=$(grep -m1 '^VERSION=' "$SCRIPT_PATH" 2>/dev/null | cut -d'"' -f2)
-VERSION="${VERSION:-unknown}"
-
 # Keep the generated bot daemon self-contained.  It does not source the main
 # manager script, so helpers used by Telegram command handlers must be defined
 # here as well.
 TELEGRAM_SCRIPT
-    declare -f _normalize_byte_metrics >> "$script_path"
+    declare -f _normalize_byte_metrics _persist_traffic >> "$script_path" || return 1
     cat >> "$script_path" << 'TELEGRAM_SCRIPT'
 format_bytes() {
     local bytes="${1:-0}"
@@ -12835,7 +12994,7 @@ load_tg_settings() {
                 PROXY_PORT|PROXY_DOMAIN|PROXY_METRICS_PORT|PROXY_CONCURRENCY|\
                 PROXY_CPUS|PROXY_MEMORY|CUSTOM_IP|PROXY_PROTOCOL|PROXY_PROTOCOL_TRUSTED_CIDRS|MASKING_ENABLED|MASKING_HOST|MASKING_PORT|\
                 AD_TAG|GEOBLOCK_MODE|BLOCKLIST_COUNTRIES|AUTO_UPDATE_ENABLED|\
-                TELEGRAM_ENABLED|TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|\
+                PORTAL_ENABLED|PORTAL_PORT|TELEGRAM_ENABLED|TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|\
                 TELEGRAM_INTERVAL|TELEGRAM_SERVER_LABEL|TELEGRAM_ALERTS_ENABLED|\
                 TELEGRAM_HISTORY_ENABLED|TELEGRAM_HISTORY_INTERVAL_MIN|TELEGRAM_HISTORY_RETENTION_DAYS|TELEGRAM_REPORT_DETAIL|\
                 LOCKDOWN_MODE|QOS_LIMIT_MBPS|HAPPY_HOURS_WINDOW|PORT_POOL_PORTS|STEALTH_PRESET|COVER_WATCHDOG_ENABLED|DDNS_ENABLED|DDNS_RECORD_NAME)
@@ -13205,7 +13364,15 @@ tg_edit() {
     [ -n "$_mid" ] || return 0
     local _args=( "chat_id=${_chat}" "message_id=${_mid}" "text=${_text}" "parse_mode=Markdown" )
     [ -n "$_markup" ] && _args+=( "reply_markup=${_markup}" )
-    _tg_post_method editMessageText "${_args[@]}" >/dev/null
+    local response
+    response=$(_tg_post_method editMessageText "${_args[@]}") || return 1
+    if [[ "$response" == *'message is not modified'* ]]; then return 0; fi
+    if [[ "$response" =~ \"error_code\"[[:space:]]*:[[:space:]]*400 ]]; then
+        _args=("chat_id=$_chat" "message_id=$_mid" "text=$_text")
+        [ -z "$_markup" ] || _args+=("reply_markup=$_markup")
+        response=$(_tg_post_method editMessageText "${_args[@]}") || return 1
+    fi
+    [[ "$response" =~ \"ok\"[[:space:]]*:[[:space:]]*true ]]
 }
 
 # Swap only the keyboard, leaving the body alone. Cheaper than a full edit and
@@ -13311,6 +13478,7 @@ get_stats() {
 _iso_to_epoch() {
     local ts="$1"
     [ -z "$ts" ] && { echo "0"; return; }
+    [[ "$ts" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && ts+="T23:59:59Z"
     local ts_clean="${ts%%.*}"
     [[ "$ts" == *Z && "$ts_clean" != *Z ]] && ts_clean="${ts_clean}Z"
     local epoch
@@ -13351,8 +13519,13 @@ apply_pending_traffic_resets() {
     [ -s "$_pending" ] || return 0
 
     local _kind _label _in _out
-    while IFS='|' read -r _kind _label _in _out; do
+    while IFS='|' read -r _kind _label _in _out || [ -n "$_kind" ]; do
         case "$_kind" in
+            flush)
+                _cum_in=0; _cum_out=0; _prev_total_in=0; _prev_total_out=0
+                _cum_user_in=(); _cum_user_out=(); _prev_user_in=(); _prev_user_out=()
+                load_traffic || return 1
+                ;;
             global)
                 [[ "${_label:-}" =~ ^[0-9]+$ ]] || _label=0
                 [[ "${_in:-}" =~ ^[0-9]+$ ]] || _in=0
@@ -13386,8 +13559,8 @@ apply_pending_traffic_resets() {
                 fi
                 ;;
         esac
-    done < "$_pending"
-    rm -f "$_pending"
+    done < "$_pending" || return 1
+    [ "${1:-}" = defer ] || rm -f "$_pending"
 }
 
 load_traffic() {
@@ -13441,7 +13614,7 @@ _FLOCK_WAIT_SUPPORTED=""
 _flock_supports_wait() {
     if [ -z "$_FLOCK_WAIT_SUPPORTED" ]; then
         if command -v flock >/dev/null 2>&1 &&
-            (exec 9>/dev/null; flock -w 0 9) 2>/dev/null; then
+            (exec 9</dev/null; flock -s -w 0 9) 2>/dev/null; then
             _FLOCK_WAIT_SUPPORTED="yes"
         else
             _FLOCK_WAIT_SUPPORTED="no"
@@ -13466,46 +13639,34 @@ _lock_fd() {
 }
 
 save_traffic() {
-    local _ul
-    local _tdir="${INSTALL_DIR}/relay_stats"
-    mkdir -p "$_tdir" 2>/dev/null
-    # Acquire lock to prevent race with flush_traffic_to_disk
-    exec 9>"${_tdir}/.traffic.lock"
-    # Fail loudly rather than returning 0: this used to report success while writing
-    # nothing, so on a host whose flock lacked -w the daemon never persisted counters and
-    # no error was ever surfaced. stderr rather than log_error() — see _lock_fd callers.
-    if ! _lock_fd 9; then
-        echo "mtproxymax: could not acquire traffic lock — traffic not saved" >&2
-        exec 9>&-
-        return 1
-    fi
-    apply_pending_traffic_resets
-    local _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || { exec 9>&-; return; }
-    chmod 600 "$_tmp"
-    echo "${_cum_in}|${_cum_out}" > "$_tmp"
-    mv "$_tmp" "$TRAFFIC_FILE" 2>/dev/null || { rm -f "$_tmp"; exec 9>&-; return; }
-    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || { exec 9>&-; return; }
-    chmod 600 "$_tmp"
-    for _ul in "${!_cum_user_in[@]}"; do
-        echo "${_ul}|${_cum_user_in[$_ul]}|${_cum_user_out[$_ul]}" >> "$_tmp"
-    done
-    mv "$_tmp" "$USER_TRAFFIC_FILE" 2>/dev/null || rm -f "$_tmp"
-    # Save raw Prometheus snapshot so secret list can compute deltas
-    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || { exec 9>&-; return; }
-    chmod 600 "$_tmp"
-    for _ul in "${!_prev_user_in[@]}"; do
-        echo "${_ul}|${_prev_user_in[$_ul]:-0}|${_prev_user_out[$_ul]:-0}" >> "$_tmp"
-    done
-    mv "$_tmp" "${_tdir}/user_traffic_snapshot" 2>/dev/null || rm -f "$_tmp"
-    # Save global Prometheus snapshot
-    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || { exec 9>&-; return; }
-    chmod 600 "$_tmp"
-    echo "${_prev_total_in}|${_prev_total_out}" > "$_tmp"
-    mv "$_tmp" "${_tdir}/global_traffic_snapshot" 2>/dev/null || rm -f "$_tmp"
-    exec 9>&-  # Release lock
+    local dir="${INSTALL_DIR}/relay_stats"
+    mkdir -p "$dir" || return 1
+    {
+        if ! _lock_fd 9 || ! apply_pending_traffic_resets defer ||
+           ! _save_traffic_locked "$dir"; then
+            echo "mtproxymax: traffic not saved" >&2
+            return 1
+        fi
+    } 9>"$dir/.traffic.lock"
+}
+
+_save_traffic_locked() {
+    _persist_traffic "$1" daemon && rm -f "$1/.traffic_reset_pending"
 }
 
 update_traffic() {
+    local dir="${INSTALL_DIR}/relay_stats"
+    mkdir -p "$dir" || return 1
+    {
+        if ! _lock_fd 9 || ! apply_pending_traffic_resets defer ||
+           ! _update_traffic_locked "$dir"; then
+            echo "mtproxymax: traffic update failed" >&2
+            return 1
+        fi
+    } 9>"$dir/.traffic.lock"
+}
+
+_update_traffic_locked() {
     local _pu _pi _po label secret created enabled _mc _mi _q _ex _notes _adtag
     # Fetch metrics once for both global and per-user stats
     local _metrics
@@ -13556,7 +13717,7 @@ update_traffic() {
             function lbl(s, k,    p, q) { p=index(s,k"=\""); if(!p) return ""; s=substr(s,p+length(k)+2); q=index(s,"\""); return q ? substr(s,1,q-1) : "" }
             /^telemt_user_octets_from_client_total\{/ { u=lbl($0,"user"); if(u) rx[u]+=$NF }
             /^telemt_user_octets_to_client_total\{/   { u=lbl($0,"user"); if(u) tx[u]+=$NF }
-            END { for(u in rx) printf "%s|%.0f|%.0f\n",u,rx[u]+0,tx[u]+0 }
+            END { for(u in tx) rx[u]+=0; for(u in rx) printf "%s|%.0f|%.0f\n",u,rx[u]+0,tx[u]+0 }
         ')
     fi
     while IFS='|' read -r label secret created enabled _mc _mi _q _ex _notes _adtag || [ -n "$label" ]; do
@@ -13577,7 +13738,7 @@ update_traffic() {
         _prev_user_out["$label"]=$uo
     done < "$SECRETS_FILE"
 
-    save_traffic
+    _save_traffic_locked "$1"
 }
 
 
@@ -13665,14 +13826,14 @@ _tg_parse_updates_awk() {
     function reset() {
         e_upd=""; e_chat=""; e_msgid=""; e_text=""; e_cbid=""; e_cbdata=""; e_cb=0
     }
-    function scalar(k, parent, v) {
+    function scalar(k, path, v) {
         if (!inel) return
-        if      (k == "update_id"  && parent == "")               e_upd    = v
-        else if (k == "message_id" && parent == "message")        e_msgid  = v
-        else if (k == "id"         && parent == "chat")           e_chat   = v
-        else if (k == "text"       && parent == "message")        e_text   = v
-        else if (k == "id"         && parent == "callback_query") e_cbid   = v
-        else if (k == "data"       && parent == "callback_query") e_cbdata = v
+        if      (k == "update_id"  && path == "")                                         e_upd    = v
+        else if (k == "message_id" && (path == ".message" || path == ".callback_query.message")) e_msgid = v
+        else if (k == "id"         && (path == ".message.chat" || path == ".callback_query.message.chat")) e_chat = v
+        else if (k == "text"       && path == ".message")                                 e_text   = v
+        else if (k == "id"         && path == ".callback_query")                          e_cbid   = v
+        else if (k == "data"       && path == ".callback_query")                          e_cbdata = v
     }
     function flush(   kind, cbid, pay, p) {
         if (e_upd == "") return
@@ -13680,6 +13841,7 @@ _tg_parse_updates_awk() {
         else      { kind = "msg"; cbid = "-";    pay = e_text }
         p = index(pay, "\n"); if (p > 0) pay = substr(pay, 1, p - 1)
         gsub(/\r/, "", pay)
+        gsub(/\t/, " ", pay)
         if (length(pay) > 512) pay = substr(pay, 1, 512)
         printf "%s\t%s\t%s\t%s\t%s\t%s\n", e_upd, kind, e_chat, e_msgid, cbid, pay
     }
@@ -13688,7 +13850,7 @@ _tg_parse_updates_awk() {
         n = length(s)
         depth = 0; instr = 0; esc = 0; intok = 0
         arrdepth = -1; inel = 0; want_result = 0
-        curkey = ""; buf = ""; kstk[0] = ""
+        curkey = ""; buf = ""; pstk[0] = ""
         reset()
         for (i = 1; i <= n; i++) {
             c = substr(s, i, 1)
@@ -13717,7 +13879,7 @@ _tg_parse_updates_awk() {
                         curkey = buf
                         if (curkey == "result" && depth == 1) want_result = 1
                     } else {
-                        scalar(curkey, kstk[depth], buf)
+                        scalar(curkey, pstk[depth], buf)
                     }
                     continue
                 }
@@ -13727,7 +13889,7 @@ _tg_parse_updates_awk() {
             if (intok) {
                 if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\n" || c == "\r") {
                     intok = 0
-                    scalar(curkey, kstk[depth], buf)
+                    scalar(curkey, pstk[depth], buf)
                     buf = ""
                     i--
                     continue
@@ -13739,13 +13901,13 @@ _tg_parse_updates_awk() {
             if (c == "{" || c == "[") {
                 if (c == "[" && want_result) { arrdepth = depth + 1; want_result = 0 }
                 depth++
-                if (c == "{" && inel && curkey == "callback_query") e_cb = 1
                 if (c == "{" && arrdepth >= 0 && depth == arrdepth + 1) {
-                    kstk[depth] = ""
+                    pstk[depth] = ""
                     inel = 1
                     reset()
                 } else {
-                    kstk[depth] = curkey
+                    pstk[depth] = (inel && depth > arrdepth + 1 ? pstk[depth - 1] "." curkey : curkey)
+                    if (c == "{" && pstk[depth] == ".callback_query") e_cb = 1
                 }
                 continue
             }
@@ -13803,6 +13965,7 @@ process_commands() {
 
 _check_tg_role() {
     local cid="$1"
+    [[ "$cid" =~ ^-?[0-9]+$ ]] || { echo none; return; }
     [ "$cid" = "${TELEGRAM_CHAT_ID:-}" ] && { echo "superadmin"; return; }
     local r="" _c _role
     [ -f "${INSTALL_DIR}/admins.conf" ] && while IFS='|' read -r _c _role _ || [ -n "$_c" ]; do
@@ -14026,8 +14189,8 @@ _process_cmd() {
                 load_tg_settings
                 local ip; ip=$(get_cached_ip)
                 local ns=$(grep "^${vlabel}|" "$SECRETS_FILE" 2>/dev/null | head -1 | cut -d'|' -f2)
-                local dh=$(domain_to_hex "${PROXY_DOMAIN:-cloudflare.com}")
-                local fs="ee${ns}${dh}"
+                local fs="dd$ns"
+                if [ "${MASKING_ENABLED:-true}" != false ]; then fs="ee$ns$(domain_to_hex "${PROXY_DOMAIN:-cloudflare.com}")"; fi
                 tg_send_to "$chat_id" "🎉 *兑换码兑换成功！*\n\n欢迎使用账户 *$(_esc "$vlabel")*!\n\n🔗 [立即连接](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\`"
                 send_proxy_qr_to "$chat_id" "$ip" "$PROXY_PORT" "$fs"
             else
@@ -14038,7 +14201,7 @@ _process_cmd() {
         /support\ *|/support@*\ *|/mp_support\ *|/mp_support@*\ *)
             local msg; msg=$(echo "$text" | cut -d' ' -f2-)
             [ -z "$msg" ] || [ "$msg" = "/support" ] || [ "$msg" = "/mp_support" ] && { tg_send_to "$chat_id" "❌ 用法： /support <message>"; return; }
-            tg_send_to "$TELEGRAM_CHAT_ID" "📩 *新的客户支持工单*\n\n👤 *用户聊天 ID*：\`${chat_id}\`\n💬 *消息*：\n${msg}\n\n👉 *如需回复*，请输入：\`/reply ${chat_id} <message>\`"
+            tg_send_to "$TELEGRAM_CHAT_ID" "📩 *新的客户支持工单*\n\n👤 *用户聊天 ID*：\`${chat_id}\`\n💬 *消息*：\n$(_esc "$msg")\n\n👉 *如需回复*，请输入：\`/reply ${chat_id} <message>\`" || { tg_send_to "$chat_id" "❌ 工单发送失败"; return 1; }
             tg_send_to "$chat_id" "✅ *工单已收到！*\n\n您的消息已转交支持团队，我们会尽快回复。"
             return
             ;;
@@ -14092,21 +14255,21 @@ _process_cmd() {
                     "${INSTALL_DIR}/mtproxymax" voucher create "$cnt" "${qta:-10G}" "${dys:-30}" &>/dev/null
                     local vbody; vbody=$(_tg_voucher_lines "$_before")
                     if [ -n "$vbody" ]; then
-                        tg_send "🎟 *已生成 ${cnt} 个兑换码*${vbody}"
+                        tg_send_to "$chat_id" "🎟 *已生成 ${cnt} 个兑换码*${vbody}"
                     else
-                        tg_send "❌ 未能生成兑换码，请查看服务器日志。"
+                        tg_send_to "$chat_id" "❌ 未能生成兑换码，请查看服务器日志。"
                     fi
                     ;;
                 list)
                     local vbody; vbody=$(_tg_voucher_lines)
                     if [ -n "$vbody" ]; then
-                        tg_send "📋 *有效兑换码*${vbody}"
+                        tg_send_to "$chat_id" "📋 *有效兑换码*${vbody}"
                     else
-                        tg_send "📋 *有效兑换码*\n\n_暂无记录。_"
+                        tg_send_to "$chat_id" "📋 *有效兑换码*\n\n_暂无记录。_"
                     fi
                     ;;
                 *)
-                    tg_send "🎟 *兑换码管理*\n\n• /mp\\_voucher create <count> <quota> <days>\n• /mp\\_voucher list"
+                    tg_send_to "$chat_id" "🎟 *兑换码管理*\n\n• /mp\\_voucher create <count> <quota> <days>\n• /mp\\_voucher list"
                     ;;
             esac
             ;;
@@ -14176,8 +14339,8 @@ _process_cmd() {
                 load_tg_settings
                 local ip; ip=$(get_cached_ip)
                 local ns=$(grep "^${label}|" "$SECRETS_FILE" 2>/dev/null | head -1 | cut -d'|' -f2)
-                local dh=$(domain_to_hex "${PROXY_DOMAIN:-cloudflare.com}")
-                local fs="ee${ns}${dh}"
+                local fs="dd$ns"
+                if [ "${MASKING_ENABLED:-true}" != false ]; then fs="ee$ns$(domain_to_hex "${PROXY_DOMAIN:-cloudflare.com}")"; fi
                 tg_send "✅ 密钥 *$(_esc "$label")* 已创建！\n\n🔗 [连接](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`"
                 send_proxy_qr "$ip" "$PROXY_PORT" "$fs"
             else
@@ -14194,7 +14357,7 @@ _process_cmd() {
                 return
             fi
             local _scount
-            _scount=$(grep -v '^#' "$SECRETS_FILE" 2>/dev/null | grep -c '|' || echo 0)
+            _scount=$(grep -c '^[^#|][^|]*|' "$SECRETS_FILE" 2>/dev/null || true)
             if [ "${_scount:-0}" -le 1 ]; then
                 tg_send "❌ 不能移除最后一个密钥"
                 return
@@ -14216,8 +14379,8 @@ _process_cmd() {
                 local ip; ip=$(get_cached_ip)
                 # Re-read the new secret from file
                 local ns=$(grep "^${label}|" "$SECRETS_FILE" 2>/dev/null | head -1 | cut -d'|' -f2)
-                local dh=$(domain_to_hex "${PROXY_DOMAIN:-cloudflare.com}")
-                local fs="ee${ns}${dh}"
+                local fs="dd$ns"
+                if [ "${MASKING_ENABLED:-true}" != false ]; then fs="ee$ns$(domain_to_hex "${PROXY_DOMAIN:-cloudflare.com}")"; fi
                 tg_send "🔄 密钥 *$(_esc "$label")* 已轮换！\n\n🔗 [连接](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`"
                 send_proxy_qr "$ip" "$PROXY_PORT" "$fs"
             else
@@ -14456,8 +14619,8 @@ _process_cmd() {
         /reply\ *|/reply@*\ *)
             local target_cid; target_cid=$(echo "$text" | awk '{print $2}')
             local ans; ans=$(echo "$text" | cut -d' ' -f3-)
-            [ -z "$target_cid" ] || [ -z "$ans" ] && { tg_send "❌ 用法： /reply <chat_id> <message>"; return; }
-            tg_send_to "$target_cid" "💬 *支持团队回复*:\n\n${ans}\n\n👉 *如需回复 back*, use \`/support <message>\`"
+            [[ "$target_cid" =~ ^-?[0-9]+$ && -n "$ans" ]] || { tg_send "❌ 用法： /reply <chat_id> <message>"; return; }
+            tg_send_to "$target_cid" "💬 *支持团队回复*:\n\n$(_esc "$ans")\n\n👉 *如需回复*，请输入 \`/support <message>\`" || { tg_send "❌ 回复发送失败"; return 1; }
             tg_send "✅ 回复已发送给用户 \`${target_cid}\`."
             ;;
         /mp_broadcast\ *|/mp_broadcast@*\ *)
@@ -14649,7 +14812,12 @@ _tg_pending_run() {
                 tg_send_to "$chat" "❌ 该模板已不存在。"
                 return 1
             fi
-            [ "$verb" = "tplnotes" ] && _cb_tpl_set "$target" notes "$value" || _cb_tpl_set "$target" expires "$value"
+            local field=expires
+            [ "$verb" = tplnotes ] && field=notes
+            if ! _cb_tpl_set "$target" "$field" "$value"; then
+                tg_send_to "$chat" "❌ 保存模板失败。"
+                return 1
+            fi
             tg_send_to "$chat" "✅ 模板 *$(_esc "$target")* 已更新。"
             ;;
         broadcast)
@@ -14757,6 +14925,8 @@ c:seti=admin
 c:setx=admin
 c:setr=admin
 c:tpl=admin
+c:tplset=superadmin
+c:tpldel=superadmin
 p=public
 p:x=public
 k=admin
@@ -15192,7 +15362,7 @@ _cb_tpl_get() {   # <name> <field 1..6> -> value, "" if absent
 }
 
 _cb_tpl_exists() {
-    [ -n "$1" ] && [ -f "${INSTALL_DIR}/templates.conf" ] && \
+    _cb_label_ok "$1" && [ -f "${INSTALL_DIR}/templates.conf" ] && \
         grep -qE "^$1\|" "${INSTALL_DIR}/templates.conf" 2>/dev/null
 }
 
@@ -15438,6 +15608,7 @@ _cb_render_confirm() {
         disable) pretty="禁用" ;;
         rotate)  pretty="轮换" ;;
         remove)  pretty="移除" ;;
+        tpldel)  pretty="删除模板" ;;
         rotall)  pretty="轮换全部密钥" ;;
         restart) pretty="重启代理" ;;
         update)  pretty="应用更新" ;;
@@ -15461,7 +15632,13 @@ _cb_render_confirm() {
             cancel_data="g"
             ;;
     esac
-    [ -n "$label" ] && ! _cb_secret_exists "$label" && { _CB_TOAST="找不到密钥 '$label'"; return 1; }
+    if [ "$verb" = tpldel ]; then
+        cancel_data="k:e:${label}:0"
+        _cb_tpl_exists "$label" || { _CB_TOAST="找不到模板 '$label'"; return 1; }
+    elif [ -n "$label" ] && ! _cb_secret_exists "$label"; then
+        _CB_TOAST="找不到密钥 '$label'"
+        return 1
+    fi
 
     local _extra=""
     case "$verb" in
@@ -15574,7 +15751,7 @@ _cb_exec_tplset() {
         q) [[ "$value" =~ ^[0-9]+[KMGTkmgt]?$ ]] || { _CB_TOAST="请输入流量大小，例如 250M 或 2G"; return 1; }
            _cb_tpl_set "$name" quota "$value" ;;
         *) _CB_TOAST="未知字段"; return 1 ;;
-    esac
+    esac || { _CB_TOAST="保存模板失败"; return 1; }
     _CB_TOAST="已保存"
     return 0
 }
@@ -16453,8 +16630,11 @@ history_prune() {
         tmp=$(mktemp "$HISTORY_DIR/.prune.XXXXXX" 2>/dev/null)
         if [ -n "$tmp" ]; then
             chmod 600 "$tmp" 2>/dev/null
-            awk -F'|' -v c="$cutoff" '$1 + 0 >= c' "$f" > "$tmp" 2>/dev/null
-            mv "$tmp" "$f" 2>/dev/null || rm -f "$tmp"
+            if ! awk -F'|' -v c="$cutoff" '$1 + 0 >= c' "$f" > "$tmp" || ! mv "$tmp" "$f"; then
+                rm -f "$tmp"
+                exec 8>&-
+                return 1
+            fi
         fi
         exec 8>&-
     done
@@ -16539,8 +16719,7 @@ _tg_periodic_report() {
                 local _ee
                 _ee=$(_iso_to_epoch "$_ex")
                 if [ "${_ee:-0}" -gt 0 ] 2>/dev/null; then
-                    local _dl=$(( (_ee - now) / 86400 ))
-                    [ "$_dl" -ge 0 ] && [ "$_dl" -le 3 ] && _exp3=$(( _exp3 + 1 ))
+                    if (( _ee > now && _ee <= now + 3 * 86400 )); then _exp3=$(( _exp3 + 1 )); fi
                 fi
             fi
         done < "$SECRETS_FILE"
@@ -16552,11 +16731,13 @@ _tg_periodic_report() {
 }
 # <<< TG_REPORT_END
 
-# No cleanup trap here. _cleanup is defined in the manager, not in this generated script,
-# and nothing here appends to _TEMP_FILES — so `trap _cleanup EXIT` could only ever print
-# "_cleanup: command not found" on every daemon exit while cleaning nothing.
-
 # Main loop
+exec 7>"$INSTALL_DIR/mtproxymax-telegram.lock" || exit 1
+if command -v flock >/dev/null 2>&1; then
+    flock -n 7 || { echo "Telegram 服务已在运行" >&2; exit 0; }
+fi
+trap 'rm -f "$PID_FILE"' EXIT
+trap 'exit 0' TERM INT
 echo "$$" > "$PID_FILE"
 mkdir -p "$(dirname "$OFFSET_FILE")"
 load_tg_settings
@@ -16567,7 +16748,7 @@ tg_enable_menu_button
 # Register the client-side "/" command menu via the manager, which owns the
 # command tables. Best-effort and backgrounded so a Telegram outage can never
 # delay or break the poll loop.
-"${INSTALL_DIR}/mtproxymax" telegram sync-commands &>/dev/null &
+"${INSTALL_DIR}/mtproxymax" telegram sync-commands 7>&- &>/dev/null &
 
 _last_report=0
 _report_interval=$(( ${TELEGRAM_INTERVAL:-6} * 3600 ))
@@ -16780,14 +16961,14 @@ telegram_service_running() {
 }
 
 setup_telegram_service() {
-    telegram_generate_service_script
+    telegram_generate_service_script || return 1
 
     local init_system
     init_system=$(detect_init_system)
 
     case "$init_system" in
     systemd)
-        cat > "${SYSTEMD_DIR}/mtproxymax-telegram.service" << 'SERVICE_EOF'
+        cat > "${SYSTEMD_DIR}/mtproxymax-telegram.service" << SERVICE_EOF
 [Unit]
 Description=MTProxyMax Telegram Bot Service
 After=network-online.target docker.service
@@ -16795,7 +16976,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/bin/bash /opt/mtproxymax/mtproxymax-telegram.sh
+ExecStart=/bin/bash "${INSTALL_DIR}/mtproxymax-telegram.sh"
 Restart=on-failure
 RestartSec=10
 StandardOutput=journal
@@ -18445,36 +18626,12 @@ instance_list() {
 # ── Backup / Restore ────────────────────────────────────────
 
 create_backup() {
-    local mf
-    mkdir -p "$BACKUP_DIR"
-    local ts; ts=$(date '+%Y%m%d-%H%M%S')
-    local backup_file="${BACKUP_DIR}/mtproxymax-${ts}.tar.gz"
-
-    # Create metadata
-    local meta_tmp; meta_tmp=$(_mktemp) || return 1
-    echo "version=${VERSION}" > "$meta_tmp"
-    echo "date=$(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> "$meta_tmp"
-    echo "hostname=$(hostname 2>/dev/null || echo unknown)" >> "$meta_tmp"
-    cp "$meta_tmp" "${INSTALL_DIR}/backup_meta.txt"
-    rm -f "$meta_tmp"
-
-    # Build file list (only existing files)
-    local files=("backup_meta.txt")
-    [ -f "${INSTALL_DIR}/connection.log" ] && files+=("connection.log")
-    for mf in "${MIGRATION_FILES[@]}"; do
-        [ -f "$mf" ] && files+=("$(basename "$mf")")
-    done
-    [ -d "$STATS_DIR" ] && files+=("relay_stats")
-    [ -d "$FLEET_DATA_DIR" ] && files+=("fleet_data")
-    [ -d "$SSL_DIR" ] && files+=("ssl")
-
-    tar czf "$backup_file" -C "$INSTALL_DIR" --exclude='*.lock' "${files[@]}" 2>/dev/null
-    chmod 600 "$backup_file"
-    rm -f "${INSTALL_DIR}/backup_meta.txt"
-
-    log_success "备份已创建：${backup_file}"
-    backup_cloud_push "$backup_file" 2>/dev/null || true
-    echo "$backup_file"
+    local path
+    path=$(ipqos_locked _archive_config backup "$BACKUP_DIR/mtproxymax-$(date '+%Y%m%d-%H%M%S')") ||
+        { log_error "备份创建失败"; return 1; }
+    log_success "备份已创建：$path"
+    backup_cloud_push "$path" 2>/dev/null || true
+    printf '%s\n' "$path"
 }
 
 restore_backup() {
@@ -18507,18 +18664,11 @@ restore_backup() {
 }
 
 _restore_backup_locked() (
-    local backup_file="$1" work listing entry
+    local backup_file="$1" work restore_files_only=true
     work=$(mktemp -d "$INSTALL_DIR/.backup-check.XXXXXX") || return 1
     trap 'rm -rf -- "$work"' EXIT
-    listing=$(tar tzf "$backup_file") || return 1
-    # Check the effective key/rate pair before extracting anything over live files.
-    for entry in secrets.conf secret_ip_limits.conf; do
-        if grep -Fxq "$entry" <<< "$listing"; then
-            tar xzf "$backup_file" -O "$entry" > "$work/$entry" || return 1
-        elif grep -Fxq "./$entry" <<< "$listing"; then
-            tar xzf "$backup_file" -O "./$entry" > "$work/$entry" || return 1
-        fi
-    done
+    _extract_archive "$backup_file" "$work" || return 1
+    [ -f "$work/settings.conf" ] || { log_error "备份中缺少 settings.conf"; return 1; }
     if [ -f "$work/secret_ip_limits.conf" ]; then
         (
             if [ -f "$work/secrets.conf" ]; then SECRETS_FILE="$work/secrets.conf"; fi
@@ -18526,25 +18676,24 @@ _restore_backup_locked() (
             load_secrets && ipqos_validate_labels
         ) || return 1
     fi
-
-    # 创建备份 of current state first
-    log_info "正在备份当前状态..."
-    create_backup &>/dev/null
-
-    # Extract
-    tar xzf "$backup_file" -C "$INSTALL_DIR" --exclude='backup_meta.txt' 2>/dev/null || return 1
-    if [ -f "$work/secrets.conf" ] && [ ! -f "$work/secret_ip_limits.conf" ]; then
-        rm -f "$IP_RATES_FILE" || return 1
+    if [ -s "$SETTINGS_FILE" ]; then
+        create_backup >/dev/null || { log_error "无法备份当前配置，已取消恢复"; return 1; }
+    else
+        # Recovery must still be possible when settings.conf itself was lost.
+        local before
+        before=$(_archive_config migrate "$BACKUP_DIR/pre-restore-$(date +%s)") ||
+            { log_error "无法备份剩余配置，已取消恢复"; return 1; }
+        log_info "现有文件已备份到 $before"
     fi
-    chmod 600 "${SECRETS_FILE}" 2>/dev/null
-
-    log_success "已从备份恢复：${backup_file}"
+    local -a MIGRATION_FILES=("${MIGRATION_FILES[@]}" "$INSTALL_DIR/connection.log")
+    _restore_manager_config "$work" "$PROFILES_DIR" "$SSL_DIR" "$FLEET_DATA_DIR" "$STATS_DIR" || return 1
+    log_success "已从备份恢复：$backup_file"
     log_info "请运行 'mtproxymax restart' 应用更改"
 )
 
 list_backups() {
     mkdir -p "$BACKUP_DIR"
-    local files; files=$(ls -1t "${BACKUP_DIR}"/mtproxymax-*.tar.gz 2>/dev/null) || true
+    local files; files=$(ls -1t "${BACKUP_DIR}"/mtproxymax-*.tar.gz "${BACKUP_DIR}"/mtproxymax-*.tar.gz.enc 2>/dev/null) || true
     if [ -z "$files" ]; then
     log_info "在 ${BACKUP_DIR} 中未找到备份"
         return
@@ -18755,7 +18904,7 @@ show_cli_help() {
     failover [on|off|status]  自动切换上游并执行 DNS 健康检查
     eco-mode [on|off|status]  为 256MB 微型服务器限制 CPU 和内存用量
     chaos-test [drop|latency] 在沙箱中执行压力和高负载恢复测试
-    evacuate [ip] [user]      一键紧急迁移服务器并清理数据
+    evacuate [ip] [user]      生成未加密的应急配置包，可选 SCP 传输
 
   运维简报与用户开通套件：
     backup send-tg [file]     将服务器备份直接发送到 Telegram 机器人聊天
@@ -18822,6 +18971,7 @@ _json_escape() {
     s="${s//\\/\\\\}"    # backslash
     s="${s//\"/\\\"}"    # double quote
     s="${s//$'\n'/\\n}"  # newline
+    s="${s//$'\r'/\\r}"  # carriage return
     s="${s//$'\t'/\\t}"  # tab
     printf '%s' "$s"
 }
@@ -20375,7 +20525,8 @@ cli_main() {
             load_settings
             load_secrets
             case "${1:-}" in
-                --encrypt|encrypt) backup_create_encrypted ;;
+                --encrypt|--encrypted|encrypt) backup_create_encrypted ;;
+                list) list_backups ;;
                 restore-encrypted) backup_restore_encrypted "$2" ;;
                 autoclean)         backup_autoclean "${2:-${BACKUP_RETENTION_DAYS:-30}}" ;;
                 send-tg)           run_backup_send_tg "$2" ;;

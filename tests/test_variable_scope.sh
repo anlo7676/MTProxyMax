@@ -40,7 +40,7 @@ assert_scope() {
 }
 
 check_root() { :; }
-is_proxy_running() { return 1; }
+is_proxy_running() { return 2; }  # Missing container, confirmed by empty docker ps.
 docker() { :; }
 ip() { printf 'default via 192.0.2.1 dev eth0\n'; }
 TC_CLASS_COUNT=0

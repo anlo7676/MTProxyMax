@@ -310,6 +310,10 @@ mtproxymax backup --encrypted
 mtproxymax restore --encrypted /path/to/backup.enc
 ```
 
+自动命名的备份在同一秒内生成时会追加序号。普通备份和迁移包包含密钥单 IP 限速、模板、调优参数和配额重置记录。新归档内的 `SHA256SUMS` 用于检查文件是否损坏，无法证明来源可信。仍可恢复没有校验清单的旧归档，请只导入来自可信来源的文件。
+
+普通恢复会先校验归档并备份当前配置。备份失败时会中止恢复，写入失败时会尝试回滚。恢复成功后请执行 `mtproxymax restart`。加密备份解密后按迁移流程导入，自动应用配置。恢复时，归档包含的配置方案、SSL、集群数据和流量统计目录会整体替换本机对应目录。
+
 服务器迁移：
 
 ```bash
@@ -319,6 +323,8 @@ mtproxymax migrate export
 # 将归档复制到新服务器后执行
 mtproxymax migrate import /path/to/mtproxymax-migration.tar.gz
 ```
+
+`mtproxymax evacuate` 会在安装目录的 `evacuation/` 下生成未加密的应急配置包，包含密钥。请妥善保管，传输完成后及时清理本地和接收端的临时副本。
 
 异地云备份：
 
