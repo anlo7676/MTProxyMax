@@ -17,7 +17,12 @@ docker() {
     echo "$*" >> "$INSTALL_DIR/calls"
     case "$1" in
         info|image|stop|rename|start|rm|kill|ps) return 0 ;;
-        inspect) echo "$active" ;;
+        inspect)
+            case "$3" in
+                *Mounts*) echo "$CONFIG_DIR" ;;
+                *Running*) echo false ;;
+                *) echo "$active" ;;
+            esac ;;
         run)
             [ "${preflight:-ok}" = ok ] || return 1
             [ "$2" = --rm ] && [ "$3" = --network ] && [ "$4" = none ] || return 1

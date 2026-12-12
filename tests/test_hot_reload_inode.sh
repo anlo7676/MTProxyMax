@@ -58,10 +58,12 @@ docker() {
     case "$1" in
         # `docker run` is invoked inside $( ) — a subshell — so the argv has to be
         # recorded in a file for the assertions to see it.
-        run)     echo "$*" >> "$DOCKER_RUN_LOG"; return 0 ;;
+        run)     echo "$*" >> "$DOCKER_RUN_LOG"
+                 if [ "$5" = --cidfile ]; then echo "cid-$4" > "$6"; fi
+                 return 0 ;;
         kill)    [ "$KILL_FAILS" = "true" ] && return 1; return 0 ;;
         ps)      [ "$INSTANCE_UP" = "true" ] && echo "mtproxymax-8443"; return 0 ;;
-        inspect) if [[ "$3" == *Mounts* ]]; then echo "$CONFIG_DIR"; else echo "0"; fi; return 0 ;;
+        inspect) case "$3" in *Mounts*) echo "$CONFIG_DIR" ;; *Running*) echo false ;; *) echo 0 ;; esac ;;
         exec)    return 1 ;;
         *)       return 0 ;;
     esac

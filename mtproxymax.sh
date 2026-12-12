@@ -911,20 +911,40 @@ ipqos_write() {
     mv -f "$tmp" "$IP_RATES_FILE"
 }
 
+ipqos_validate_labels() {
+    local name
+    local -A known=()
+    for name in "${SECRETS_LABELS[@]}"; do known[$name]=1; done
+    for name in "${!IP_RATES[@]}"; do
+        if [ -z "${known[$name]:-}" ]; then
+            log_error "单 IP 限速引用了不存在的密钥 '$name'，已取消恢复"
+            return 1
+        fi
+    done
+}
+
 # Rates belong to labels. A rename explicitly supplies its previous label,
 # even when a legacy database contains duplicate raw credentials.
 declare -A ipqos_renamed_from=()
 ipqos_reconcile() {
-    local name i old
-    local -A rates=() seen=()
+    local name i old key rest
+    local -A rates=() seen=() previous_labels=()
     ipqos_read || return 1
+    # Ignore stale rules even when a newly added or imported key reuses a label.
+    if [ "${#IP_RATES[@]}" -gt 0 ] && [ -f "$SECRETS_FILE" ]; then
+        while IFS='|' read -r name key rest || [ -n "$name" ]; do
+            [[ "$name" =~ ^[a-zA-Z0-9_-]+$ && "$key" =~ ^[0-9a-fA-F]{32}$ ]] || continue
+            previous_labels[$name]=1
+        done < "$SECRETS_FILE" || return 1
+    fi
     for i in "${!SECRETS_LABELS[@]}"; do
         name="${SECRETS_LABELS[$i]}"
         [[ "$name" =~ ^[a-zA-Z0-9_-]+$ && -n "${SECRETS_KEYS[$i]}" ]] || return 1
         [ -z "${seen[$name]:-}" ] || { log_error "密钥标签重复：$name"; return 1; }
         seen[$name]=1
         old="${ipqos_renamed_from[$name]:-$name}"
-        rates[$name]="${IP_RATES[$old]:-0}"
+        rates[$name]=0
+        if [ -n "${previous_labels[$old]:-}" ]; then rates[$name]="${IP_RATES[$old]:-0}"; fi
         if [ "$name" = "${ipqos_new_label:-}" ]; then
             rates[$name]="${ipqos_new_rate:-0}"
         fi
@@ -1108,13 +1128,47 @@ _engine_stage_instances() {
 }
 
 _instance_mount() {
-    docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/telemt"}}{{.Source}}{{end}}{{end}}' "$1"
+    local dir file=config.toml src
+    dir=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/telemt"}}{{.Source}}{{end}}{{end}}' "$1") || return 1
+    if [ -n "$dir" ]; then printf '%s\n' "$dir"; return 0; fi
+    # Legacy installations mounted the exact config file instead of its directory.
+    [ "$1" = "$CONTAINER_NAME" ] || file="config-${1##*-}.toml"
+    src=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/telemt/'"$file"'"}}{{.Source}}{{end}}{{end}}' "$1") || return 1
+    if [ "$src" = "$CONFIG_DIR/$file" ] || [ "$src" -ef "$CONFIG_DIR/$file" ]; then
+        printf '%s\n' "$CONFIG_DIR"
+    fi
 }
 
 _instance_owned() {
     local mount
     mount=$(_instance_mount "$1") || return 1
     [ "$mount" = "$CONFIG_DIR" ] || [ "$mount" -ef "$CONFIG_DIR" ]
+}
+
+# Mutations require a positive state and mount check. A failed inspect alone
+# cannot distinguish a missing container from an unavailable Docker daemon.
+_managed_state() {
+    local cname="$1" state listing
+    if is_proxy_running "$cname"; then
+        state=running
+    elif [ "$?" = 1 ]; then
+        state=stopped
+    elif listing=$(docker ps -a --format '{{.Names}}') && ! grep -Fxq "$cname" <<< "$listing"; then
+        echo absent
+        return 0
+    else
+        log_error "无法确认容器 $cname 的运行状态，已取消操作" >&2
+        return 1
+    fi
+    _instance_owned "$cname" || { log_error "无法确认容器 $cname 的配置挂载归属，已取消操作" >&2; return 1; }
+    echo "$state"
+}
+
+_confirm_stopped() {
+    local state
+    state=$(docker inspect -f '{{.State.Running}}' "$1") && [ "$state" = false ] && return 0
+    log_error "无法确认容器 $1 已停止"
+    return 1
 }
 
 _engine_prepare_instances() {
@@ -1133,6 +1187,10 @@ _engine_prepare_instances() {
         fi
         if [ -n "${desired[$cname]:-}" ]; then
             live_instances[$cname]=1
+            if ! $replace && [ ! -s "$work/config-$port.toml" ]; then
+                log_error "缺少副实例 $cname 的原配置，无法安全热重载"
+                return 1
+            fi
             $replace || continue
         else
             if [ "${restoring_instances:-false}" != true ] && [ "$mode" != restart ]; then
@@ -1177,8 +1235,8 @@ _engine_apply_instances() {
         cat "$work/$cname/config.toml" > "$file" && chmod 644 "$file" || return 1
         if $replace; then
             if ! $launch && [ -z "${live_instances[$cname]:-}" ]; then continue; fi
-            _launch_instance_container "$port" || return 1
             launched_instances+=("$cname")
+            _launch_instance_container "$port" || return 1
             engine_wait_ready "$port" "$cname" || return 1
             if $enhanced; then ipqos_wait "${receipts[$cname]}" "$cname" || return 1; fi
         elif [ -n "${live_instances[$cname]:-}" ]; then
@@ -1213,8 +1271,10 @@ _engine_install() {
         if $running; then
             docker stop --timeout 10 "$CONTAINER_NAME" >/dev/null || return 1
             stopped=true
+            _confirm_stopped "$CONTAINER_NAME" || return 1
         fi
-        if $running || docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+        if [ "$primary_state" != absent ]; then
+            _instance_owned "$CONTAINER_NAME" || return 1
             docker rename "$CONTAINER_NAME" "$backup_container" || return 1
             switched=true
         fi
@@ -1253,27 +1313,60 @@ _engine_install() {
 # Rollback gets a new request ID so a delayed receipt cannot pass verification.
 _engine_restore_hot() {
     local cname="$1" port="$2" file="$3" old_id expected=""
+    local saved="$work/${file##*/}"
+    [ -s "$saved" ] || { log_error "缺少 $cname 的原配置，无法回滚热重载"; return 1; }
     if $enhanced; then
         old_id=$(ipqos_revision) || return 1
         awk -v id="$old_id" '/^\[/ {access=($0=="[access]")}
             access && /^mtpm_revision = / {$0="mtpm_revision = \"" id "\""}
-            {print}' "$work/${file##*/}" > "$file" || return 1
-        expected=$(ipqos_expected "$file") || return 1
+            {print}' "$saved" > "$work/rollback.toml" || return 1
+        expected=$(ipqos_expected "$work/rollback.toml") || return 1
+        cat "$work/rollback.toml" > "$file" || return 1
     fi
     _engine_reload_one "$cname" "$port" "$file" "$expected"
 }
 
+# A failed docker run can still leave a container. Only remove the ID issued
+# for this attempt, never another container that happens to use the same name.
+_discard_candidate() {
+    local cidfile="$work/$1.cid" id listing
+    if [ ! -s "$cidfile" ]; then
+        if listing=$(docker ps -a --format '{{.Names}}') && ! grep -Fxq "$1" <<< "$listing"; then
+            rm -f "$cidfile"
+            return
+        fi
+        log_error "缺少本次创建的容器 ID，无法确认 $1 已清理"
+        return 1
+    fi
+    id=$(cat "$cidfile") && [ -n "$id" ] || return 1
+    if docker rm -f "$id" >/dev/null &&
+       listing=$(docker ps -a --no-trunc --format '{{.ID}}') && ! grep -Fxq "$id" <<< "$listing"; then
+        rm -f "$cidfile"
+        return
+    fi
+    log_error "无法确认新容器 $1 ($id) 已删除，正在尝试停止它"
+    docker stop --timeout 10 "$id" >/dev/null && _confirm_stopped "$id" || log_error "请立即检查容器 $id 的状态"
+    return 1
+}
+
 _engine_rollback() {
     local old_port cname port file rc=0
+    local -A unrestored=()
     # Release all candidate ports first. Continue recovery of other instances
     # even if a single Docker operation or acknowledgement fails.
     for cname in "${launched_instances[@]}"; do
-        docker rm -f "$cname" >/dev/null 2>&1 || true
+        _discard_candidate "$cname" || rc=1
     done
-    if $launched; then docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true; fi
-    if $switched; then docker rename "$backup_container" "$CONTAINER_NAME" || rc=1; fi
+    if $launched; then _discard_candidate "$CONTAINER_NAME" || rc=1; fi
+    if $switched && ! docker rename "$backup_container" "$CONTAINER_NAME"; then
+        unrestored[$CONTAINER_NAME]=1
+        rc=1
+    fi
     for cname in "${renamed_instances[@]}"; do
-        docker rename "$cname-rollback-$BASHPID" "$cname" || rc=1
+        if ! docker rename "$cname-rollback-$BASHPID" "$cname"; then
+            unrestored[$cname]=1
+            rc=1
+        fi
     done
     if $changed; then
         _restore_files "$work" "$IP_RATES_FILE" "$INSTALL_DIR/.telemt_version" "$CONFIG_DIR/config.toml" || rc=1
@@ -1282,13 +1375,14 @@ _engine_rollback() {
         file="$CONFIG_DIR/config-${cname##*-}.toml"
         _restore_files "$work" "$file" || rc=1
     done
-    if $stopped; then
+    if $stopped && [ -z "${unrestored[$CONTAINER_NAME]:-}" ]; then
         old_port=$(awk '$1=="port" && $2=="=" {print $3; exit}' "$work/config.toml") || rc=1
         docker start "$CONTAINER_NAME" >/dev/null && engine_wait_ready "${old_port:-$PROXY_PORT}" || rc=1
     elif $running && $changed && ! $replace; then
         _engine_restore_hot "$CONTAINER_NAME" "$PROXY_PORT" "$CONFIG_DIR/config.toml" || rc=1
     fi
     for cname in "${stopped_instances[@]}"; do
+        [ -z "${unrestored[$cname]:-}" ] || continue
         docker start "$cname" >/dev/null && engine_wait_ready "${cname##*-}" "$cname" || rc=1
     done
     if ! $replace; then
@@ -1316,7 +1410,7 @@ _engine_apply_locked() (
     local mode="$1" force="${2:-false}" work target
     local running=false launch=false replace=true enhanced=false
     local changed=false switched=false stopped=false launched=false
-    local primary_port="$PROXY_PORT" perform_preflight=true
+    local primary_port="$PROXY_PORT" primary_state perform_preflight=true
     local -a stopped_instances=() renamed_instances=() launched_instances=() touched_instances=() targets=()
     local -A desired=() live_instances=() receipts=()
     if [ "${restoring_instances:-false}" != true ]; then local -A previous_instances=(); fi
@@ -1339,9 +1433,14 @@ _engine_apply_locked() (
     else
         docker info >/dev/null 2>&1 || { log_error "Docker 不可用，未修改引擎"; return 1; }
     fi
-    if is_proxy_running; then
+    primary_state=$(_managed_state "$CONTAINER_NAME") || return 1
+    if [ "$primary_state" = running ]; then
         running=true
         launch=true
+        if [[ "$mode" == speed || "$mode" == reload ]] && [ ! -s "$CONFIG_DIR/config.toml" ]; then
+            log_error "缺少运行中主实例的原配置，请先恢复配置或重启代理"
+            return 1
+        fi
         if $enhanced && [[ "$mode" == speed || "$mode" == reload ]] && engine_matches "$target" &&
             _engine_config_in_sync "$CONFIG_DIR/config.toml" "$CONTAINER_NAME"; then
             replace=false
@@ -1378,7 +1477,10 @@ ipqos_set() (
     for i in "${!SECRETS_LABELS[@]}"; do
         [ "${SECRETS_LABELS[$i]}" != "$name" ] || found=true
     done
-    $found || { log_error "密钥 '$name' 未找到"; return 1; }
+    if ! $found && ! [[ "$value" = 0 && "$name" =~ ^[a-zA-Z0-9_-]+$ && -n "${IP_RATES[$name]:-}" ]]; then
+        log_error "密钥 '$name' 未找到"
+        return 1
+    fi
     if [ "$value" = 0 ]; then
         if [ -z "${IP_RATES[$name]:-}" ]; then log_info "该密钥未设置单 IP 限速"; return 0; fi
         unset 'IP_RATES[$name]'
@@ -4754,7 +4856,10 @@ _apply_manager_config() {
     load_settings
     load_instances || return 1
     load_secrets || return 1
-    if is_proxy_running; then
+    ipqos_validate_labels || return 1
+    local state
+    state=$(_managed_state "$CONTAINER_NAME") || return 1
+    if [ "$state" = running ]; then
         restart_proxy_container
     else
         _engine_apply_locked restore
@@ -10264,17 +10369,17 @@ upstream_test() {
 is_proxy_running() {
     local _cname="${1:-${CONTAINER_NAME:-mtproxymax}}"
     local _state
-    _state=$(docker inspect -f '{{.State.Running}}' "$_cname" 2>/dev/null)
+    _state=$(docker inspect -f '{{.State.Running}}' "$_cname" 2>/dev/null) || _state=""
     if [ "$_state" = "true" ]; then
         return 0
     elif [ "$_state" = "false" ]; then
         return 1
     fi
     # If inspect failed to report true or false (e.g. transient Docker daemon latency
-    # or socket hiccup), retry once after a short pause before treating it as not running.
+    # or socket hiccup), retry once. Status 2 means unknown, not stopped.
     sleep 0.5 2>/dev/null || sleep 1
-    _state=$(docker inspect -f '{{.State.Running}}' "$_cname" 2>/dev/null)
-    [ "$_state" = "true" ]
+    _state=$(docker inspect -f '{{.State.Running}}' "$_cname" 2>/dev/null) || return 2
+    case "$_state" in true) return 0 ;; false) return 1 ;; *) return 2 ;; esac
 }
 
 run_proxy_container() {
@@ -10286,92 +10391,15 @@ run_proxy_container() {
 }
 
 _launch_proxy_container() {
-    # Check port availability
     if ! is_port_available "$PROXY_PORT"; then
-        # Check if it's our own container
-        if is_proxy_running; then
-            log_info "端口 ${PROXY_PORT} 正由 MTProxyMax 使用"
-        else
-            log_error "端口 ${PROXY_PORT} 已被其他进程占用"
-            return 1
-        fi
+        log_error "端口 ${PROXY_PORT} 已被其他进程占用"
+        return 1
     fi
-
-    # Run container
     log_info "正在端口 ${PROXY_PORT} 上启动 telemt 代理..."
-
-    local _docker_args=(
-        --name "$CONTAINER_NAME"
-        --restart unless-stopped
-        --network host
-        --log-opt max-size=10m
-        --log-opt max-file=3
-    )
-    [ -n "${PROXY_CPUS}" ] && _docker_args+=(--cpus "${PROXY_CPUS}")
-    [ -n "${PROXY_MEMORY}" ] && _docker_args+=(--memory "${PROXY_MEMORY}")
-
-    local _run_out
-    _run_out=$(docker run -d "${_docker_args[@]}" \
-        --ulimit nofile=65535:65535 \
-        -v "${CONFIG_DIR}:/etc/telemt:ro" \
-        "$(get_docker_image)" /etc/telemt/config.toml 2>&1) || {
-            # Check if failure was caused by resource limits (CPU/Memory cgroup rejection in unprivileged LXC/containers)
-            if [ -n "${PROXY_MEMORY}" ] || [ -n "${PROXY_CPUS}" ]; then
-                if echo "$_run_out" | grep -E -iq "(cgroup|permission denied|OCI runtime create failed|memory|swap|cpus)"; then
-                    log_warn "宿主 cgroup 拒绝容器 CPU 或内存限制（例如非特权 LXC），正在取消资源限制后重试..."
-                    _docker_args=(
-                        --name "$CONTAINER_NAME"
-                        --restart unless-stopped
-                        --network host
-                        --log-opt max-size=10m
-                        --log-opt max-file=3
-                    )
-                    docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
-                    _run_out=$(docker run -d "${_docker_args[@]}" \
-                        --ulimit nofile=65535:65535 \
-                        -v "${CONFIG_DIR}:/etc/telemt:ro" \
-                        "$(get_docker_image)" /etc/telemt/config.toml 2>&1) || true
-                fi
-            fi
-
-            if ! is_proxy_running; then
-                if echo "$_run_out" | grep -E -q "(cgroup|Message recipient disconnected|systemd|dbus|EOF|timeout|system\.slice|runc|OCI runtime create failed)"; then
-                    log_warn "检测到精简型或低内存 VPS 上的 Docker cgroup/D-Bus 超时，正在尝试自动恢复..."
-                    [ -w /proc/sys/vm/drop_caches ] && { sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; }
-                    if command -v systemctl &>/dev/null; then
-                        systemctl daemon-reload 2>/dev/null || true
-                        systemctl restart dbus 2>/dev/null || true
-                        sleep 1
-                        systemctl restart docker 2>/dev/null || true
-                        sleep 2
-                    fi
-                    docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
-                    log_info "D-Bus 和内存缓存恢复后，正在重新启动容器..."
-                    _run_out=$(docker run -d "${_docker_args[@]}" \
-                        --ulimit nofile=65535:65535 \
-                        -v "${CONFIG_DIR}:/etc/telemt:ro" \
-                        "$(get_docker_image)" /etc/telemt/config.toml 2>&1) || {
-                            # If standard retry still fails, attempt fallback with explicit host cgroup namespace
-                            docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
-                            _run_out=$(docker run -d "${_docker_args[@]}" \
-                                --cgroupns host \
-                                -v "${CONFIG_DIR}:/etc/telemt:ro" \
-                                "$(get_docker_image)" /etc/telemt/config.toml 2>&1) || {
-                                    docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
-                                    log_error "完成恢复尝试后仍无法启动容器"
-                                    echo -e "  ${DIM}${_run_out}${NC}"
-                                    return 1
-                                }
-                        }
-                else
-                    docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
-                    log_error "无法启动容器"
-                    echo -e "  ${DIM}${_run_out}${NC}"
-                    return 1
-                fi
-            fi
-        }
-
+    local -a resources=()
+    [ -n "${PROXY_CPUS}" ] && resources+=(--cpus "$PROXY_CPUS")
+    [ -n "${PROXY_MEMORY}" ] && resources+=(--memory "$PROXY_MEMORY")
+    _run_candidate "$CONTAINER_NAME" config.toml "${resources[@]}" || return 1
     is_proxy_running || { log_error "新容器未运行"; return 1; }
 }
 
@@ -10406,12 +10434,19 @@ _proxy_started() {
 }
 
 stop_proxy_container() {
-    if is_proxy_running; then
+    ipqos_locked _stop_proxy_locked
+}
+
+_stop_proxy_locked() {
+    local state
+    state=$(_managed_state "$CONTAINER_NAME") || return 1
+    _stop_all_instances || return 1
+    if [ "$state" = running ]; then
         # Flush traffic counters to disk before stopping
         flush_traffic_to_disk 2>/dev/null
         # Prevent Docker from auto-restarting the container
         docker update --restart=no "$CONTAINER_NAME" &>/dev/null || true
-        if docker stop --timeout 10 "$CONTAINER_NAME" 2>/dev/null; then
+        if docker stop --timeout 10 "$CONTAINER_NAME" >/dev/null && _confirm_stopped "$CONTAINER_NAME"; then
             traffic_tracking_teardown
             speed_limit_clear 2>/dev/null || true
             # Signal intentional stop — prevents bot auto-recovery from restarting
@@ -10424,43 +10459,64 @@ stop_proxy_container() {
     else
         log_info "代理未运行"
     fi
-    # Also stop secondary instances
-    _stop_all_instances 2>/dev/null
 }
 
 _stop_all_instances() {
     [ -f "$INSTANCES_FILE" ] || return 0
-    load_instances 2>/dev/null
-    local i
-    for i in "${!INSTANCE_PORTS[@]}"; do
-        docker stop --timeout 10 "mtproxymax-${INSTANCE_PORTS[$i]}" &>/dev/null || true
+    load_instances || return 1
+    local port cname state
+    local -a names=()
+    for port in "${INSTANCE_PORTS[@]}"; do
+        cname="mtproxymax-$port"
+        state=$(_managed_state "$cname") || return 1
+        if [ "$state" = running ]; then names+=("$cname"); fi
+    done
+    for cname in "${names[@]}"; do
+        docker stop --timeout 10 "$cname" >/dev/null || { log_error "无法停止副实例 $cname"; return 1; }
+        _confirm_stopped "$cname" || return 1
     done
 }
 
 _launch_instance_container() {
-    local port="$1" cname="mtproxymax-$1" output
-    local cidfile="$work/mtproxymax-$1.cid"
+    _run_candidate "mtproxymax-$1" "config-$1.toml"
+}
+
+# Retrying a container must not restart the daemon and revive retired instances.
+_run_candidate() {
+    local cname="$1" file="$2" cidfile="$work/$1.cid" output
+    shift 2
     local -a args=(--name "$cname" --cidfile "$cidfile" --restart unless-stopped --network host
         --ulimit nofile=65535:65535 --log-opt max-size=10m --log-opt max-file=3
-        -v "$CONFIG_DIR:/etc/telemt:ro" "$(get_docker_image)" "/etc/telemt/config-$port.toml")
-    if output=$(docker run -d "${args[@]}" 2>&1); then return 0; fi
-    # A failed run may leave a created container. Remove only that attempt's ID.
-    if [ -s "$cidfile" ]; then docker rm -f "$(cat "$cidfile")" >/dev/null || return 1; fi
-    # Retry cgroup failures without restarting the daemon during a switch.
-    if [[ "$output" =~ cgroup|systemd|dbus|system\.slice|OCI\ runtime ]]; then
-        rm -f "$cidfile" || return 1
-        if output=$(docker run -d --cgroupns host "${args[@]}" 2>&1); then return 0; fi
-        if [ -s "$cidfile" ]; then docker rm -f "$(cat "$cidfile")" >/dev/null || return 1; fi
-    fi
-    log_error "副实例 $cname 启动失败：$output"
-    return 1
+        -v "$CONFIG_DIR:/etc/telemt:ro" "$(get_docker_image)" "/etc/telemt/$file")
+    local -a options=("$@")
+    while true; do
+        if output=$(docker run -d "${options[@]}" "${args[@]}" 2>&1); then
+            [ -s "$cidfile" ] && return 0
+            log_error "未取得新容器 $cname 的 ID，请检查容器状态"
+            return 1
+        fi
+        if [ "${#options[@]}" -gt 0 ] && [ "${options[0]}" != --cgroupns ] &&
+           grep -Eiq 'cgroup|permission denied|OCI runtime create failed|memory|swap|cpus' <<< "$output"; then
+            log_warn "宿主拒绝容器资源限制，正在取消限制后重试..."
+            options=()
+        elif [ "${options[0]:-}" != --cgroupns ] &&
+             [[ "$output" =~ cgroup|systemd|dbus|system\.slice|OCI\ runtime|EOF|timeout|runc ]]; then
+            options=(--cgroupns host)
+        else
+            log_error "容器 $cname 启动失败：$output"
+            return 1
+        fi
+        _discard_candidate "$cname" || return 1
+    done
 }
 
 start_proxy_container() {
+    local state
+    state=$(_managed_state "$CONTAINER_NAME") || return 1
     # Clear intentional-stop flag
     rm -f /tmp/.mtproxymax_stopped 2>/dev/null
 
-    if is_proxy_running; then
+    if [ "$state" = running ]; then
         log_info "代理已在运行"
         return 0
     fi
@@ -10485,7 +10541,7 @@ restart_proxy_container() {
 # container's view without needing any binary inside the image.
 _engine_config_in_sync() {
     local cfg="$1" cname="$2" pid
-    [ -f "$cfg" ] || return 0
+    [ -s "$cfg" ] || return 1
     pid=$(docker inspect -f '{{.State.Pid}}' "$cname" 2>/dev/null) || return 1
     [ -n "$pid" ] && [ "$pid" != "0" ] || return 1
     local rel="/etc/telemt/$(basename "$cfg")"
@@ -10510,11 +10566,13 @@ reload_proxy_config() {
 }
 
 _reload_proxy_locked() {
-    local i port cname target running=false stale=false
+    local i port cname target state running=false stale=false
     if [ -s "$IP_RATES_FILE" ]; then ipqos_single_instance || return 1; fi
     target=$(engine_target_version) || return 1
-    if is_proxy_running; then
+    state=$(_managed_state "$CONTAINER_NAME") || return 1
+    if [ "$state" = running ]; then
         running=true
+        [ -s "$CONFIG_DIR/config.toml" ] || { log_error "缺少主实例原配置，无法热重载"; return 1; }
         _engine_config_in_sync "$CONFIG_DIR/config.toml" "$CONTAINER_NAME" || stale=true
     fi
     load_instances || return 1
@@ -10524,6 +10582,7 @@ _reload_proxy_locked() {
         cname="mtproxymax-$port"
         _instance_container_running "$cname" || continue
         _instance_owned "$cname" || { log_error "无法确认副实例 $cname 的配置挂载"; return 1; }
+        [ -s "$CONFIG_DIR/config-$port.toml" ] || { log_error "缺少副实例 $cname 的原配置，无法热重载"; return 1; }
         _engine_config_in_sync "$CONFIG_DIR/config-$port.toml" "$cname" || stale=true
         if ipqos_required; then engine_matches "$target" "$cname" || stale=true; fi
     done
@@ -18115,6 +18174,8 @@ uninstall() {
 
     echo ""
     log_info "正在移除服务..."
+    local primary_state
+    primary_state=$(_managed_state "$CONTAINER_NAME") || return 1
     telegram_remove_service
     main_service_remove
 
@@ -18130,8 +18191,9 @@ uninstall() {
     syn_shield_off 2>/dev/null || true
 
     log_info "正在移除容器..."
-    docker stop "$CONTAINER_NAME" 2>/dev/null || true
-    docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
+    if [ "$primary_state" != absent ]; then
+        _instance_owned "$CONTAINER_NAME" && docker rm -f "$CONTAINER_NAME" >/dev/null || return 1
+    fi
 
     log_info "正在移除 Docker 镜像..."
     docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep "^${DOCKER_IMAGE_BASE}:" | xargs -r docker rmi 2>/dev/null || true
@@ -18174,14 +18236,18 @@ load_instances() {
 }
 
 save_instances() {
-    local tmp; tmp=$(_mktemp) || return 1
-    echo "# MTProxyMax 实例——格式：PORT|METRICS_PORT|ENABLED|LABEL" > "$tmp"
-    local i
+    local tmp i
+    # Stage beside the destination so the final rename is atomic.
+    tmp=$(_mktemp "${INSTANCES_FILE%/*}") || return 1
+    if ! printf '%s\n' '# MTProxyMax 实例——格式：PORT|METRICS_PORT|ENABLED|LABEL' > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
     for i in "${!INSTANCE_PORTS[@]}"; do
-        echo "${INSTANCE_PORTS[$i]}|${INSTANCE_METRICS_PORTS[$i]}|${INSTANCE_ENABLED[$i]}|${INSTANCE_LABELS[$i]}" >> "$tmp"
+        printf '%s|%s|%s|%s\n' "${INSTANCE_PORTS[$i]}" "${INSTANCE_METRICS_PORTS[$i]}" \
+            "${INSTANCE_ENABLED[$i]}" "${INSTANCE_LABELS[$i]}" >> "$tmp" || { rm -f "$tmp"; return 1; }
     done
-    chmod 600 "$tmp"
-    mv "$tmp" "$INSTANCES_FILE"
+    chmod 600 "$tmp" && mv -f "$tmp" "$INSTANCES_FILE" || { rm -f "$tmp"; return 1; }
 }
 
 _next_free_metrics_port() {
@@ -18265,7 +18331,7 @@ _instance_add_locked() {
 # A standalone add must leave the running primary and its peers untouched.
 _install_one_instance() (
     local PROXY_PORT="$1" PROXY_METRICS_PORT="$2" cname="mtproxymax-$1"
-    local file="$CONFIG_DIR/config-$1.toml" work expected="" started=false
+    local file="$CONFIG_DIR/config-$1.toml" work expected=""
     local backup="$cname-rollback-$BASHPID" renamed=false
     work=$(mktemp -d "$INSTALL_DIR/.instance.XXXXXX") || return 1
     trap 'rm -rf -- "$work"' EXIT
@@ -18286,12 +18352,15 @@ _install_one_instance() (
     INSTANCE_ENABLED+=("true")
     INSTANCE_LABELS+=("$3")
     if cat "$work/config.toml" > "$file" && chmod 644 "$file" &&
-       _launch_instance_container "$1" && started=true && engine_wait_ready "$1" "$cname" &&
+       _launch_instance_container "$1" && engine_wait_ready "$1" "$cname" &&
        { [ -z "$expected" ] || ipqos_wait "$expected" "$cname"; } && save_instances; then
         if $renamed; then docker rm "$backup" >/dev/null || log_warn "请检查旧容器 $backup"; fi
         return 0
     fi
-    if $started; then docker rm -f "$cname" >/dev/null || log_error "移除新副实例 $cname 失败"; fi
+    if ! _discard_candidate "$cname"; then
+        trap - EXIT
+        log_error "副实例清理失败，已保留备份 $work"
+    fi
     _restore_files "$work" "$file" || trap - EXIT
     if $renamed; then docker rename "$backup" "$cname" || log_error "请检查旧容器 $backup"; fi
     return 1
@@ -18303,43 +18372,50 @@ instance_remove() {
 
 _instance_remove_locked() {
     load_instances || return 1
-    local port="$1"
-    local idx=-1 i
+    local port="$1" idx=-1 i
     for i in "${!INSTANCE_PORTS[@]}"; do
         [ "${INSTANCE_PORTS[$i]}" = "$port" ] && idx=$i && break
     done
     [ "$idx" = "-1" ] && { log_error "端口 ${port} 上没有实例"; return 1; }
 
-    # Stop and remove container
-    local cname="mtproxymax-${port}"
-    local containers
-    containers=$(docker ps -a --format '{{.Names}}') || return 1
-    if grep -Fxq "$cname" <<< "$containers"; then
-        _instance_owned "$cname" || { log_error "无法确认副实例 $cname 的配置挂载"; return 1; }
-        docker rm -f "$cname" >/dev/null || { log_error "移除副实例 $cname 失败"; return 1; }
-    fi
-
-    # Remove config
-    rm -f "${CONFIG_DIR}/config-${port}.toml"
-
-    # Remove from arrays
-    local new_ports=() new_mports=() new_enabled=() new_labels=()
-    for i in "${!INSTANCE_PORTS[@]}"; do
-        [ "$i" = "$idx" ] && continue
-        new_ports+=("${INSTANCE_PORTS[$i]}")
-        new_mports+=("${INSTANCE_METRICS_PORTS[$i]}")
-        new_enabled+=("${INSTANCE_ENABLED[$i]}")
-        new_labels+=("${INSTANCE_LABELS[$i]}")
-    done
-    INSTANCE_PORTS=("${new_ports[@]}")
-    INSTANCE_METRICS_PORTS=("${new_mports[@]}")
-    INSTANCE_ENABLED=("${new_enabled[@]}")
-    INSTANCE_LABELS=("${new_labels[@]}")
-    save_instances || return 1
+    _remove_one_instance "$port" "$idx" || return 1
+    load_instances || return 1
     apply_firewall_rules 2>/dev/null || true
-
     log_success "端口 ${port} 上的实例已移除"
 }
+
+# Leave the original container intact until the new list has been persisted.
+_remove_one_instance() (
+    local port="$1" idx="$2" cname="mtproxymax-$1" state work rc=0
+    local file="$CONFIG_DIR/config-$1.toml"
+    state=$(_managed_state "$cname") || return 1
+    work=$(mktemp -d "$INSTALL_DIR/.instance.XXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    _snapshot_files "$work" "$INSTANCES_FILE" "$file" || return 1
+    trap 'trap - EXIT; log_error "移除操作中断，请检查 $cname 和备份 $work"; exit 1' INT TERM HUP
+    unset 'INSTANCE_PORTS[idx]' 'INSTANCE_METRICS_PORTS[idx]' 'INSTANCE_ENABLED[idx]' 'INSTANCE_LABELS[idx]'
+    save_instances || { log_error "保存实例清单失败，已取消移除"; return 1; }
+    if [ "$state" = running ]; then
+        docker stop --timeout 10 "$cname" >/dev/null && _confirm_stopped "$cname" || rc=1
+    fi
+    if [ "$rc" = 0 ]; then rm -f "$file" || rc=1; fi
+    if [ "$rc" = 0 ] && [ "$state" != absent ]; then
+        docker rm "$cname" >/dev/null || rc=1
+    fi
+    [ "$rc" != 0 ] || return 0
+    log_error "移除副实例 $cname 失败，正在恢复"
+    if ! _restore_files "$work" "$INSTANCES_FILE" "$file"; then
+        trap - EXIT
+        return 1
+    fi
+    if [ "$state" = running ]; then
+        if ! { _instance_owned "$cname" && docker start "$cname" >/dev/null && engine_wait_ready "$port" "$cname"; }; then
+            trap - EXIT
+            log_error "副实例 $cname 恢复失败，已保留备份 $work"
+        fi
+    fi
+    return 1
+)
 
 instance_list() {
     echo ""
@@ -18413,7 +18489,9 @@ restore_backup() {
     fi
 
     # Show metadata
-    local meta; meta=$(tar xzf "$backup_file" -O backup_meta.txt 2>/dev/null)
+    local meta
+    meta=$(tar xzf "$backup_file" -O backup_meta.txt 2>/dev/null) ||
+        meta=$(tar xzf "$backup_file" -O ./backup_meta.txt 2>/dev/null) || meta=""
     if [ -n "$meta" ]; then
         echo ""
     echo -e "  ${BOLD}备份信息：${NC}"
@@ -18425,20 +18503,44 @@ restore_backup() {
     local confirm; read -r confirm
     [[ "$confirm" =~ ^[yY] ]] || { log_info "已取消恢复"; return 0; }
 
+    ipqos_locked _restore_backup_locked "$backup_file"
+}
+
+_restore_backup_locked() (
+    local backup_file="$1" work listing entry
+    work=$(mktemp -d "$INSTALL_DIR/.backup-check.XXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    listing=$(tar tzf "$backup_file") || return 1
+    # Check the effective key/rate pair before extracting anything over live files.
+    for entry in secrets.conf secret_ip_limits.conf; do
+        if grep -Fxq "$entry" <<< "$listing"; then
+            tar xzf "$backup_file" -O "$entry" > "$work/$entry" || return 1
+        elif grep -Fxq "./$entry" <<< "$listing"; then
+            tar xzf "$backup_file" -O "./$entry" > "$work/$entry" || return 1
+        fi
+    done
+    if [ -f "$work/secret_ip_limits.conf" ]; then
+        (
+            if [ -f "$work/secrets.conf" ]; then SECRETS_FILE="$work/secrets.conf"; fi
+            IP_RATES_FILE="$work/secret_ip_limits.conf"
+            load_secrets && ipqos_validate_labels
+        ) || return 1
+    fi
+
     # 创建备份 of current state first
     log_info "正在备份当前状态..."
     create_backup &>/dev/null
 
     # Extract
     tar xzf "$backup_file" -C "$INSTALL_DIR" --exclude='backup_meta.txt' 2>/dev/null || return 1
-    if tar tzf "$backup_file" | grep -Fx secrets.conf >/dev/null && ! tar tzf "$backup_file" | grep -Fx secret_ip_limits.conf >/dev/null; then
-        rm -f "$IP_RATES_FILE"
+    if [ -f "$work/secrets.conf" ] && [ ! -f "$work/secret_ip_limits.conf" ]; then
+        rm -f "$IP_RATES_FILE" || return 1
     fi
     chmod 600 "${SECRETS_FILE}" 2>/dev/null
 
     log_success "已从备份恢复：${backup_file}"
     log_info "请运行 'mtproxymax restart' 应用更改"
-}
+)
 
 list_backups() {
     mkdir -p "$BACKUP_DIR"
