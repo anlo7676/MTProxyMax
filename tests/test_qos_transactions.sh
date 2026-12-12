@@ -134,10 +134,15 @@ if profile_load mismatch; then exit 1; fi
     grep -q '不存在的密钥' "$INSTALL_DIR/restore.log"
     test ! -f "$SETTINGS_FILE"
     create_backup() { :; }
-    tar czf "$INSTALL_DIR/valid.tar.gz" -C "$INSTALL_DIR" secrets.conf secret_ip_limits.conf \
-        -C "$PROFILES_DIR/mismatch" ./settings.conf ./backup_meta.txt
-    tar czf "$INSTALL_DIR/legacy.tar.gz" -C "$INSTALL_DIR" ./secrets.conf \
-        -C "$PROFILES_DIR/mismatch" ./settings.conf
+    # BusyBox applies the last -C to every entry. Keep the invalid sidecar
+    # from the mismatch fixture out of both valid archives.
+    fixture="$INSTALL_DIR/valid-fixture"
+    mkdir "$fixture"
+    cp "$SECRETS_FILE" "$IP_RATES_FILE" "$PROFILES_DIR/mismatch/settings.conf" \
+        "$PROFILES_DIR/mismatch/backup_meta.txt" "$fixture/"
+    tar czf "$INSTALL_DIR/valid.tar.gz" -C "$fixture" secrets.conf secret_ip_limits.conf \
+        ./settings.conf ./backup_meta.txt
+    tar czf "$INSTALL_DIR/legacy.tar.gz" -C "$fixture" ./secrets.conf ./settings.conf
     restore_backup "$INSTALL_DIR/legacy.tar.gz" <<< y >/dev/null
     test ! -e "$IP_RATES_FILE"
     restore_backup "$INSTALL_DIR/valid.tar.gz" <<< y >/dev/null
