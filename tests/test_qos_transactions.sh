@@ -427,3 +427,15 @@ test "$(wc -l < "$live")" = 2
 _stop_all_instances
 test ! -s "$live"
 echo '  PASS stop validates all mounts and confirms each secondary actually stopped'
+
+(
+    mkdir -p "$STATS_DIR"
+    touch "$STATS_DIR/.restore_pending"
+    flush_traffic_to_disk() { touch "$INSTALL_DIR/old-counters"; }
+    if fail_launch=yes cli_main restart; then exit 1; fi
+    test -e "$STATS_DIR/.restore_pending"
+    cli_main restart
+    test ! -e "$STATS_DIR/.restore_pending"
+    test ! -e "$INSTALL_DIR/old-counters"
+)
+echo '  PASS failed restart keeps recovery pending until a verified replacement'

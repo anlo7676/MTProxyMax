@@ -593,6 +593,36 @@ check_dependencies() {
     fi
 }
 
+# Keep numeric fields decimal in both Bash arithmetic and JSON.
+_decimal_fields() {
+    local field value
+    for field in "$@"; do
+        value=${!field}
+        [[ "$value" =~ ^[0-9]+$ ]] || return 1
+        value=${value#"${value%%[!0]*}"}
+        printf -v "$field" '%s' "${value:-0}"
+    done
+}
+
+# Validate the civil time before applying an explicit offset. BusyBox date
+# may normalize an invalid day or ignore an offset, so round-trip in UTC.
+_secret_expiry() {
+    local ts="$1" civil zone epoch offset=0
+    case "$ts" in 0|never) echo 0; return 0 ;; esac
+    [[ "$ts" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && ts+="T23:59:59Z"
+    [[ "$ts" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$ ]] || return 1
+    civil=${BASH_REMATCH[1]}
+    zone=${BASH_REMATCH[2]}
+    epoch=$(_iso_to_epoch "${civil}Z") || return 1
+    [ "$epoch" -gt 0 ] && [ "$(_utc_from_epoch "$epoch" '+%Y-%m-%dT%H:%M:%S')" = "$civil" ] || return 1
+    if [ "$zone" != Z ]; then
+        offset=$((10#${zone:1:2} * 3600 + 10#${zone:4:2} * 60))
+        if [ "${zone:0:1}" = '-' ]; then offset=$((-offset)); fi
+    fi
+    (( epoch > offset )) || return 1
+    _utc_from_epoch "$((epoch - offset))" '+%Y-%m-%dT%H:%M:%SZ'
+}
+
 # Parse human-readable byte sizes (e.g., 5G, 500M, 1T) to raw bytes
 parse_human_bytes() {
     local input="${1:-0}"
@@ -1266,7 +1296,7 @@ _engine_install() {
         _engine_prepare_instances || return 1
     fi
 
-    if $running && [ "${restoring_traffic:-false}" != true ]; then
+    if $running && [ "${restoring_traffic:-false}" != true ] && [ ! -e "$STATS_DIR/.restore_pending" ]; then
         flush_traffic_to_disk || log_warn "引擎切换前未能保存流量计数"
     fi
     if $replace && $launch; then
@@ -1296,6 +1326,10 @@ _engine_install() {
         _engine_reload_one "$CONTAINER_NAME" "$PROXY_PORT" "$CONFIG_DIR/config.toml" "$expected" || return 1
     fi
     if $perform_preflight; then mv -f "$IPQOS_MARKER" "$INSTALL_DIR/.telemt_version" || return 1; fi
+    # Only a verified replacement starts a fresh generation of byte counters.
+    if $launch && $replace && [ -e "$STATS_DIR/.restore_pending" ]; then
+        rm -f "$STATS_DIR/.restore_pending" || return 1
+    fi
     trap - INT TERM HUP
     for cname in "${renamed_instances[@]}"; do
         docker rm "$cname-rollback-$BASHPID" >/dev/null || log_warn "请检查已停止的旧副实例 $cname-rollback-$BASHPID"
@@ -1304,7 +1338,7 @@ _engine_install() {
         docker rm "$backup_container" >/dev/null || log_warn "请检查已停止的旧容器 $backup_container"
     fi
     if $launch && $replace; then
-        _proxy_started || log_warn "代理已就绪，部分启动后操作未完成"
+        _proxy_started 6>&- || log_warn "代理已就绪，部分启动后操作未完成"
     elif ! $launch; then
         log_info "已保存配置，将在下次启动时生效"
     elif $enhanced; then
@@ -1640,6 +1674,7 @@ load_secrets() {
             [[ "$_mc" =~ ^[0-9]+$ ]] || _mc="0"
             [[ "$_mi" =~ ^[0-9]+$ ]] || _mi="0"
             [[ "$_q" =~ ^[0-9]+$ ]] || _q="0"
+            _decimal_fields _mc _mi _q || return 1
             [ "$_en" != "true" ] && [ "$_en" != "false" ] && _en="true"
 
             SECRETS_LABELS+=("$label")
@@ -2320,6 +2355,7 @@ _normalize_byte_metrics() {
 }
 
 _fetch_metrics() {
+    [ ! -e "$STATS_DIR/.restore_pending" ] || return 1
     _fetch_metrics_raw | _normalize_byte_metrics
 }
 
@@ -2331,14 +2367,14 @@ _fetch_metrics_raw() {
         return 0
     fi
     local mport="${PROXY_METRICS_PORT:-9090}"
-    _METRICS_CACHE=$(curl -s --noproxy '*' --max-time 2 "http://127.0.0.1:${mport}/metrics" 2>/dev/null) || true
+    _METRICS_CACHE=$(curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:${mport}/metrics" 2>/dev/null) || _METRICS_CACHE=""
     if [ -z "$_METRICS_CACHE" ]; then
-        _METRICS_CACHE=$(curl -s --noproxy '*' --max-time 2 "http://localhost:${mport}/metrics" 2>/dev/null) || true
+        _METRICS_CACHE=$(curl -fsS --noproxy '*' --max-time 2 "http://localhost:${mport}/metrics" 2>/dev/null) || _METRICS_CACHE=""
     fi
     if [ -z "$_METRICS_CACHE" ] && [ "${ENGINE_MODE:-docker}" = "docker" ] && command -v docker &>/dev/null; then
         local _cip
         _cip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' mtproxymax 2>/dev/null | head -1)
-        [ -n "$_cip" ] && _METRICS_CACHE=$(curl -s --noproxy '*' --max-time 2 "http://${_cip}:${mport}/metrics" 2>/dev/null) || true
+        [ -n "$_cip" ] && _METRICS_CACHE=$(curl -fsS --noproxy '*' --max-time 2 "http://${_cip}:${mport}/metrics" 2>/dev/null) || _METRICS_CACHE=""
     fi
     _METRICS_CACHE_AGE=$now
     [ -n "$_METRICS_CACHE" ] && echo "$_METRICS_CACHE" && return 0
@@ -2450,6 +2486,10 @@ get_cumulative_proxy_stats() {
     [[ "${snap_out:-0}" =~ ^[0-9]+$ ]] || snap_out=0
 
     local live_in=0 live_out=0 conns=0
+    if [ -e "$STATS_DIR/.restore_pending" ]; then
+        echo "$saved_in $saved_out 0"
+        return 0
+    fi
     read -r live_in live_out conns <<< "$(get_proxy_stats)"
 
     local delta_in=$((live_in - snap_in))
@@ -2592,25 +2632,62 @@ _lock_fd() {
     fi
 }
 
+# The lock must survive replacement of relay_stats. Keep the same ordering
+# everywhere: configuration lock (when needed), then traffic lock.
+_traffic_locked() {
+    local lock="$INSTALL_DIR/.traffic.lock" rc=0
+    if ! command -v flock >/dev/null 2>&1; then
+        mkdir "$lock.d" 2>/dev/null || return 1
+        "$@" || rc=$?
+        rmdir "$lock.d" || return 1
+        return "$rc"
+    fi
+    {
+        _lock_fd 6 || return 1
+        "$@"
+    } 6>"$lock"
+}
+
+# Reject failed/partial HTTP responses before they can replace a good baseline.
+_valid_byte_metrics() {
+    awk -v prev_in="${2:-0}" -v prev_out="${3:-0}" '
+        /^telemt_user_octets_(from|to)_client_total\{/ {
+            if ($0 !~ /[{,]user="[a-zA-Z0-9_-]+"[,}]/ ||
+                $0 !~ /}[[:space:]]+[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ ||
+                $NF+0 >= 9223372036854775808) exit 1
+            if ($0 ~ /^telemt_user_octets_from_/) { rx+=$NF; have_rx=1 }
+            else { tx+=$NF; have_tx=1 }
+        }
+        END {
+            if ((!have_rx && !have_tx) || (prev_in+0 > 0 && !have_rx) ||
+                (prev_out+0 > 0 && !have_tx) || rx >= 9223372036854775808 ||
+                tx >= 9223372036854775808) exit 1
+        }
+    ' <<< "$1"
+}
+
+_traffic_metrics() {
+    local raw normalized
+    raw=$(curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null) || return 1
+    normalized=$(_normalize_byte_metrics <<< "$raw") || return 1
+    _valid_byte_metrics "$normalized" "${1:-0}" "${2:-0}" || return 1
+    printf '%s\n' "$normalized"
+}
+
 # One-shot flush of traffic counters to disk (for use before stop/restart)
 # Works standalone — loads cumulative from disk, computes delta from live metrics, saves back
 flush_traffic_to_disk() {
+    _traffic_locked _flush_traffic_locked
+}
+
+_flush_traffic_locked() {
+    [ ! -e "$STATS_DIR/.restore_pending" ] || return 0
     local _l _i _o label secret created enabled _mc _mi _q _ex _notes _adtag
     local _stats_dir="${INSTALL_DIR}/relay_stats"
     local _tf="${_stats_dir}/cumulative_traffic"
     local _utf="${_stats_dir}/user_traffic"
     local _snap="${_stats_dir}/user_traffic_snapshot"
     mkdir -p "$_stats_dir" || return 1
-    # Acquire lock to prevent race with daemon's save_traffic
-    exec 9>"${_stats_dir}/.traffic.lock" || return 1
-    # Report failure rather than returning 0: this used to claim success while writing
-    # nothing, which silently discarded counters. Plain stderr, not log_error(), because
-    # this also runs from the daemon, which has no logging helpers of its own.
-    if ! _lock_fd 9; then
-        echo "mtproxymax: could not acquire traffic lock — counters not flushed" >&2
-        exec 9>&-
-        return 1
-    fi
 
     # Load existing cumulative totals
     local cum_in=0 cum_out=0
@@ -2650,11 +2727,9 @@ flush_traffic_to_disk() {
     [[ "${snap_gout:-0}" =~ ^[0-9]+$ ]] || snap_gout=0
 
     # Fetch current live metrics
-    local _metrics _have_metrics=false
-    _metrics=$(curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null | _normalize_byte_metrics) || true
-    [ -n "$_metrics" ] && _have_metrics=true
-
-    if $_have_metrics; then
+    local _metrics
+    _metrics=$(_traffic_metrics "$snap_gin" "$snap_gout") || return 1
+    {
         # Global traffic delta
         local cur_gin cur_gout
         cur_gin=$(echo "$_metrics" | awk '/^telemt_user_octets_from_client_total\{/{s+=$NF}END{printf "%.0f",s}')
@@ -2710,14 +2785,8 @@ flush_traffic_to_disk() {
             _fu_snap_in["$label"]=$ui
             _fu_snap_out["$label"]=$uo
         done < "$SECRETS_FILE"
-    fi
-    # If metrics unavailable, still save existing cumulative (don't lose what we have)
-    # Snapshot resets to 0 so next session starts fresh
-
-    local rc=0
-    _persist_traffic "$_stats_dir" flush || rc=1
-    exec 9>&-
-    return "$rc"
+    }
+    _persist_traffic "$_stats_dir" flush
 }
 
 # Both writers hold .traffic.lock. Stage counters and the reload marker together,
@@ -2739,16 +2808,11 @@ _persist_traffic() (
         echo "$cum_in|$cum_out" > "$tmp/cumulative_traffic" || return 1
         for user in "${!_fu_cum_in[@]}"; do
             echo "$user|${_fu_cum_in[$user]}|${_fu_cum_out[$user]:-0}" >> "$tmp/user_traffic" || return 1
-            if ! $_have_metrics; then echo "$user|0|0" >> "$tmp/user_traffic_snapshot" || return 1; fi
         done
-        if $_have_metrics; then
-            for user in "${!_fu_snap_in[@]}"; do
-                echo "$user|${_fu_snap_in[$user]}|${_fu_snap_out[$user]:-0}" >> "$tmp/user_traffic_snapshot" || return 1
-            done
-            echo "$cur_gin|$cur_gout" > "$tmp/global_traffic_snapshot" || return 1
-        else
-            echo '0|0' > "$tmp/global_traffic_snapshot" || return 1
-        fi
+        for user in "${!_fu_snap_in[@]}"; do
+            echo "$user|${_fu_snap_in[$user]}|${_fu_snap_out[$user]:-0}" >> "$tmp/user_traffic_snapshot" || return 1
+        done
+        echo "$cur_gin|$cur_gout" > "$tmp/global_traffic_snapshot" || return 1
     else
         echo "$_cum_in|$_cum_out" > "$tmp/cumulative_traffic" || return 1
         for user in "${!_cum_user_in[@]}"; do
@@ -3317,13 +3381,13 @@ _secret_set_limits_locked() {
 
     # Update only provided values (validate numeric)
     if [ -n "$max_conns" ]; then
-        [[ "$max_conns" =~ ^[0-9]+$ ]] || { log_error "最大连接数必须是数字"; return 1; }
+        _decimal_fields max_conns && [ "${#max_conns}" -le 7 ] || { log_error "最大连接数必须是 0–1000000 的整数"; return 1; }
         [ "$max_conns" -gt 1000000 ] && { log_error "最大连接数不能超过 1000000"; return 1; }
         [ "$max_conns" -gt 0 ] && [ "$max_conns" -lt 5 ] && log_warn "Telegram 每台设备约使用 3 个连接；设置低于 5 可能导致无法连接"
         SECRETS_MAX_CONNS[$idx]="$max_conns"
     fi
     if [ -n "$max_ips" ]; then
-        [[ "$max_ips" =~ ^[0-9]+$ ]] || { log_error "最大 IP 数必须是数字"; return 1; }
+        _decimal_fields max_ips && [ "${#max_ips}" -le 7 ] || { log_error "最大 IP 数必须是 0–1000000 的整数"; return 1; }
         [ "$max_ips" -gt 1000000 ] && { log_error "最大 IP 数不能超过 1000000"; return 1; }
         SECRETS_MAX_IPS[$idx]="$max_ips"
     fi
@@ -3333,17 +3397,11 @@ _secret_set_limits_locked() {
         SECRETS_QUOTA[$idx]="$quota_bytes"
     fi
     if [ -n "$expires" ]; then
-        if [ "$expires" = "0" ] || [ "$expires" = "never" ]; then
-            SECRETS_EXPIRES[$idx]="0"
-        elif [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
-            # Date only — append time component for RFC 3339
-            SECRETS_EXPIRES[$idx]="${expires}T23:59:59Z"
-        elif [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$ ]]; then
-            SECRETS_EXPIRES[$idx]="$expires"
-        else
+        if ! expires=$(_secret_expiry "$expires"); then
             log_error "到期日期格式无效（使用 YYYY-MM-DD，永不过期则使用 0）"
             return 1
         fi
+        SECRETS_EXPIRES[$idx]="$expires"
     fi
 
     _secret_commit "$no_restart" || return 1
@@ -3441,51 +3499,60 @@ _secret_clear_adtag_locked() {
 
 # Re-enable a quota-exceeded secret with optional traffic reset
 secret_reenable() {
-    local label="$1"
-
-    local idx=-1 i
-    for i in "${!SECRETS_LABELS[@]}"; do
-        if [ "${SECRETS_LABELS[$i]}" = "$label" ]; then idx=$i; break; fi
-    done
-    [ "$idx" = "-1" ] && { log_error "密钥 '${label}' 未找到"; return 1; }
-
-    if [ "${SECRETS_ENABLED[$idx]}" = "true" ]; then
-        log_info "密钥 '${label}' 已经启用"
+    local label="$1" idx answer=""
+    idx=$(_get_secret_idx "$label")
+    [ "$idx" != -1 ] || { log_error "密钥 '$label' 未找到"; return 1; }
+    if [ "${SECRETS_ENABLED[$idx]}" = true ]; then
+        log_info "密钥 '$label' 已经启用"
         return 0
     fi
-
-    # Re-enable
-    SECRETS_ENABLED[$idx]="true"
-    save_secrets || return 1
-
-    # Offer quota reset
-    local _quota="${SECRETS_QUOTA[$idx]:-0}"
-    if [ "$_quota" -gt 0 ] 2>/dev/null; then
+    if [ "${SECRETS_QUOTA[$idx]:-0}" -gt 0 ] 2>/dev/null; then
         echo -en "  ${BOLD}是否重置配额流量计数器？[y/N]：${NC} "
-        local _ans; read -r _ans
-        if [[ "$_ans" =~ ^[yY] ]]; then
-            if secret_reset_traffic "$label" "no_reload" >/dev/null 2>&1; then
-                log_success "已重置 '${label}' 的流量计数器"
-            else
-                log_warn "重置 '${label}' 的流量计数器失败"
-            fi
-        fi
+        read -r answer || answer=""
     fi
+    ipqos_locked _secret_change_locked _secret_reenable_locked "$label" "${SECRETS_KEYS[$idx]}" "$answer"
+}
 
-    load_settings 2>/dev/null || true
-    if [ "${QUOTA_ENFORCEMENT_MODE:-manager}" = "engine" ]; then
+_secret_reenable_locked() {
+    local label="$1" idx
+    idx=$(_get_secret_idx "$label")
+    if [ "$idx" = -1 ] || [ "${SECRETS_KEYS[$idx]}" != "$2" ]; then
+        log_error "密钥已更改，请重新载入"
+        return 1
+    fi
+    [ "${SECRETS_ENABLED[$idx]}" != true ] || return 0
+    SECRETS_ENABLED[$idx]=true
+    save_secrets || return 1
+    load_settings || return 1
+    if [ "${QUOTA_ENFORCEMENT_MODE:-manager}" = engine ]; then
         restart_proxy_container || return 1
     else
         reload_proxy_config || return 1
     fi
-    log_success "密钥 '${label}' 已重新启用"
+    # A failed engine transaction must never consume a requested quota reset.
+    if [[ "$3" =~ ^[yY] ]]; then
+        secret_reset_traffic "$label" no_reload || log_warn "密钥已启用，但重置 '$label' 的流量计数器失败"
+    fi
+    log_success "密钥 '$label' 已重新启用"
 }
 
 # Reset traffic counters for a secret (or all)
 secret_reset_traffic() {
+    _traffic_locked _reset_user_traffic_locked "$@" || return 1
+    if [ "${2:-}" != no_reload ]; then
+        load_settings 2>/dev/null || true
+        if [ "${QUOTA_ENFORCEMENT_MODE:-manager}" = engine ]; then
+            restart_proxy_container || return 1
+        else
+            reload_proxy_config || return 1
+        fi
+    fi
+}
+
+_reset_user_traffic_locked() {
     local f
     local label="${1:-}"
-    local no_reload="${2:-}"
+    [ ! -e "$STATS_DIR/.restore_pending" ] || { log_error "请先重启代理以完成恢复"; return 1; }
     [ -z "$label" ] && { log_error "用法： mtproxymax secret reset-traffic <label|all>"; return 1; }
 
     local _ut="${STATS_DIR}/user_traffic"
@@ -3497,7 +3564,7 @@ secret_reset_traffic() {
     # A reset needs a live baseline. Without it the engine's lifetime
     # Prometheus counters would appear as newly consumed traffic immediately.
     local _reset_metrics
-    if ! _reset_metrics=$(_fetch_metrics 2>/dev/null) || [ -z "$_reset_metrics" ]; then
+    if ! _reset_metrics=$(_fetch_metrics 2>/dev/null | _normalize_byte_metrics) || ! _valid_byte_metrics "$_reset_metrics"; then
         log_error "无法重置流量：实时指标不可用。"
         return 1
     fi
@@ -3505,13 +3572,6 @@ secret_reset_traffic() {
     # A running Telegram daemon keeps its own counters in memory. Serialize the
     # disk update with save_traffic() and leave it a reset command to consume
     # before its next write, otherwise it would restore the pre-reset values.
-    exec 9>"${STATS_DIR}/.traffic.lock"
-    if ! _lock_fd 9; then
-        log_error "无法获取流量锁，Telegram 守护进程可能正忙。"
-        exec 9>&-
-        return 1
-    fi
-
     if [ "$label" = "all" ]; then
         : > "$_ut" 2>/dev/null || true
         : > "$_qa" 2>/dev/null || true
@@ -3529,6 +3589,7 @@ secret_reset_traffic() {
                 /^telemt_user_octets_from_client_total\{/ { u = get_user($0); if (u) in_oct[u] += $NF }
                 /^telemt_user_octets_to_client_total\{/ { u = get_user($0); if (u) out_oct[u] += $NF }
                 END {
+                    for (u in out_oct) in_oct[u]+=0
                     for (u in in_oct) {
                         printf "%s|%.0f|%.0f\n", u, in_oct[u], out_oct[u]
                     }
@@ -3548,7 +3609,6 @@ secret_reset_traffic() {
         done
         if [ "$found" = "false" ]; then
             log_error "密钥 '${label}' 未找到"
-            exec 9>&-
             return 1
         fi
 
@@ -3573,16 +3633,6 @@ secret_reset_traffic() {
         log_success "已重置 '${label}' 的流量计数器"
     fi
 
-    exec 9>&-
-
-    if [ "${no_reload:-}" != "no_reload" ]; then
-        load_settings 2>/dev/null || true
-        if [ "${QUOTA_ENFORCEMENT_MODE:-manager}" = "engine" ]; then
-            restart_proxy_container 2>/dev/null || true
-        else
-            reload_proxy_config 2>/dev/null || true
-        fi
-    fi
 }
 
 # Show limits for a secret
@@ -3818,7 +3868,7 @@ _secret_import_locked() {
     local added=0 skipped=0
     local row
     while IFS= read -r row || [ -n "$row" ]; do
-        row=${row//$'\r'/}
+        row=${row%$'\r'}
         [[ "$row" == *'|'* ]] || row=${row//,/|}
         IFS='|' read -r label key col3 col4 col5 col6 col7 col8 col9 col10 col_rest <<< "$row"
         [[ "$label" =~ ^# ]] || [ -z "$label" ] && continue
@@ -3839,7 +3889,7 @@ _secret_import_locked() {
         fi
 
         local created enabled max_conns max_ips quota expires notes ad_tag
-        if [ "$col3" = "true" ] || [ "$col3" = "false" ]; then
+        if { [ "$col3" = "true" ] || [ "$col3" = "false" ]; } && [ -z "$col10" ]; then
             created="$(date +%s)"
             enabled="$col3"
             max_conns="$col4"
@@ -3848,9 +3898,9 @@ _secret_import_locked() {
             expires="$col7"
             notes="$col8"
             ad_tag="$col9"
-        else
+        elif { [[ "$col3" =~ ^[0-9]+$ ]] && [[ "$col4" =~ ^(true|false)$ ]]; } ||
+             [ "$row" = "$label|$key" ]; then
             created="${col3:-$(date +%s)}"
-            [[ "$created" =~ ^[0-9]+$ ]] || created="$(date +%s)"
             enabled="${col4:-true}"
             max_conns="$col5"
             max_ips="$col6"
@@ -3858,13 +3908,17 @@ _secret_import_locked() {
             expires="$col8"
             notes="$col9"
             ad_tag="$col10"
+        else
+            log_warn "跳过启用状态或创建时间无效的密钥 $label"
+            skipped=$((skipped + 1))
+            continue
         fi
 
-        if [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then expires+="T23:59:59Z"; fi
-        if ! [[ "$enabled" =~ ^(true|false)$ && "${max_conns:-0}" =~ ^[0-9]+$ &&
-                "${max_ips:-0}" =~ ^[0-9]+$ && "${quota:-0}" =~ ^[0-9]+$ &&
-                "${expires:-0}" =~ ^(0|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2}))$ &&
-                "$ad_tag" =~ ^([a-fA-F0-9]{32})?$ ]]; then
+        max_conns=${max_conns:-0}; max_ips=${max_ips:-0}; quota=${quota:-0}
+        if ! [[ "$enabled" =~ ^(true|false)$ && "$ad_tag" =~ ^([a-fA-F0-9]{32})?$ ]] ||
+           ! _decimal_fields max_conns max_ips quota ||
+           ! [ "$max_conns" -le 1000000 ] || ! [ "$max_ips" -le 1000000 ] ||
+           ! [ "$quota" -ge 0 ] || ! expires=$(_secret_expiry "${expires:-0}"); then
             log_warn "跳过限制字段无效的密钥 $label"
             skipped=$((skipped + 1))
             continue
@@ -4723,7 +4777,7 @@ secret_sub() {
 
 # Export users as JSON
 secret_export_json() {
-    local i first=true exp_raw exp_epoch enabled
+    local i first=true exp_raw exp_epoch enabled conns ips quota
     printf '[\n'
     for i in "${!SECRETS_LABELS[@]}"; do
         if $first; then first=false; else printf ',\n'; fi
@@ -4732,9 +4786,11 @@ secret_export_json() {
         exp_raw="${SECRETS_EXPIRES[$i]:-0}"
         exp_epoch=0
         [ "$exp_raw" = 0 ] || exp_epoch=$(_iso_to_epoch "$exp_raw")
+        conns=${SECRETS_MAX_CONNS[$i]:-0}; ips=${SECRETS_MAX_IPS[$i]:-0}; quota=${SECRETS_QUOTA[$i]:-0}
+        _decimal_fields conns ips quota || return 1
         printf '  {"label": "%s", "key": "%s", "enabled": %s, "max_conns": %s, "max_ips": %s, "quota_bytes": %s, "expires_iso": "%s", "expires_epoch": %s, "notes": "%s", "ad_tag": "%s"}' \
-            "${SECRETS_LABELS[$i]}" "${SECRETS_KEYS[$i]}" "$enabled" "${SECRETS_MAX_CONNS[$i]:-0}" \
-            "${SECRETS_MAX_IPS[$i]:-0}" "${SECRETS_QUOTA[$i]:-0}" "$exp_raw" "$exp_epoch" \
+            "${SECRETS_LABELS[$i]}" "${SECRETS_KEYS[$i]}" "$enabled" "$conns" \
+            "$ips" "$quota" "$exp_raw" "$exp_epoch" \
             "$(_json_escape "${SECRETS_NOTES[$i]:-}")" "$(_json_escape "${SECRETS_AD_TAGS[$i]:-}")"
     done
     printf '\n]\n'
@@ -4851,12 +4907,24 @@ _profile_save_locked() {
     [ -z "$name" ] && { log_error "用法： mtproxymax profile save <name>"; return 1; }
     [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "配置方案名称只能包含字母、数字、下划线和连字符"; return 1; }
 
-    local dir="${PROFILES_DIR}/${name}"
-    mkdir -p "$dir" || return 1
-    _snapshot_files "$dir" "${MIGRATION_FILES[@]}" || return 1
-    if [ ! -f "$IP_RATES_FILE" ]; then rm -f "$dir/${IP_RATES_FILE##*/}" || return 1; fi
-    if [ ! -f "$INSTANCES_FILE" ]; then rm -f "$dir/${INSTANCES_FILE##*/}" || return 1; fi
-    echo "$(date +%s)" > "${dir}/.timestamp" || return 1
+    local dir="${PROFILES_DIR}/${name}" work
+    mkdir -p "$PROFILES_DIR" || return 1
+    work=$(mktemp -d "$PROFILES_DIR/.save.XXXXXX") || return 1
+    if ! mkdir "$work/new" || ! _snapshot_files "$work/new" "${MIGRATION_FILES[@]}" ||
+       ! date +%s > "$work/new/.timestamp" || ! touch "$work/new/.complete"; then
+        rm -rf "$work"
+        return 1
+    fi
+    if [ -e "$dir" ] && ! mv "$dir" "$work/old"; then rm -rf "$work"; return 1; fi
+    if ! mv "$work/new" "$dir"; then
+        if [ -e "$work/old" ] && ! mv "$work/old" "$dir"; then
+            log_error "配置方案回滚失败，原方案保留在 $work/old"
+            return 1
+        fi
+        rm -rf "$work"
+        return 1
+    fi
+    rm -rf "$work"
     log_success "Profile '${name}' saved"
 }
 
@@ -4872,7 +4940,11 @@ _restore_directories() {
         [ -d "$src/$base" ] && [ ! -L "$src/$base" ] || return 1
         cp -a "$src/$base" "$snapshot/new/" || { log_error "准备 $base 目录失败"; return 1; }
         if [ "$dir" = "$STATS_DIR" ]; then
+            # Retain totals, but discard baselines from the source engine.
+            echo '0|0' > "$snapshot/new/$base/global_traffic_snapshot" || return 1
+            : > "$snapshot/new/$base/user_traffic_snapshot" || return 1
             echo flush > "$snapshot/new/$base/.traffic_reset_pending" || return 1
+            : > "$snapshot/new/$base/.restore_pending" || return 1
             restoring_traffic=true
         fi
     done
@@ -4902,7 +4974,35 @@ _rollback_directories() {
     return "$rc"
 }
 
+# Validate the effective combination, including partial legacy archives that
+# keep some local files. A full key database replaces both sidecars.
+_validate_restore_policy() (
+    local src="$1"
+    if [ -f "$src/secrets.conf" ]; then
+        SECRETS_FILE="$src/secrets.conf"
+        IP_RATES_FILE="$src/secret_ip_limits.conf"
+        INSTANCES_FILE="$src/instances.conf"
+    else
+        [ ! -f "$src/secret_ip_limits.conf" ] || IP_RATES_FILE="$src/secret_ip_limits.conf"
+        [ ! -f "$src/instances.conf" ] || INSTANCES_FILE="$src/instances.conf"
+    fi
+    load_secrets && ipqos_validate_labels || return 1
+    if [ "${#IP_RATES[@]}" -gt 0 ]; then ipqos_single_instance || return 1; fi
+)
+
 _restore_manager_config() {
+    _validate_restore_policy "$1" || return 1
+    local dir
+    for dir in "${@:2}"; do
+        if [ "$dir" = "$STATS_DIR" ] && [ -d "$1/${dir##*/}" ]; then
+            _traffic_locked _restore_manager_locked "$@"
+            return $?
+        fi
+    done
+    _restore_manager_locked "$@"
+}
+
+_restore_manager_locked() {
     local src="$1" snapshot port restoring_instances=true restoring_traffic=false failed=false
     shift
     local -a swapped_dirs=()
@@ -4931,7 +5031,14 @@ _apply_manager_config() {
     local src="$1" f base
     for f in "${MIGRATION_FILES[@]}"; do
         base=${f##*/}
-        [ -f "$src/$base" ] || continue
+        if [ ! -f "$src/$base" ]; then
+            if [ -f "$src/.complete" ] || [ -f "$src/SHA256SUMS" ]; then
+                case "$base" in
+                    templates.conf|tunings.conf|secrets_quota_reset.conf) rm -f "$f" || return 1 ;;
+                esac
+            fi
+            continue
+        fi
         cp "$src/$base" "$f" && chmod 600 "$f" || return 1
     done
     if [ -f "$src/${SECRETS_FILE##*/}" ]; then
@@ -5246,19 +5353,24 @@ _archive_checksums() (
     find . -type f ! -path './SHA256SUMS' -exec sha256sum {} + | sort
 )
 
-# Only accept regular files and directories, including legacy ./-prefixed names.
-_extract_archive() (
+# Apply the same archive structure rules before publishing and extracting.
+_archive_entries_valid() (
     set -o pipefail
-    local archive="$1" dest="$2" manifest
+    local archive="$1"
     if ! tar -tzf "$archive" | awk '
         { sub(/^(\.\/)+/, ""); sub(/\/$/, "") }
         /^\// || /(^|\/)\.\.($|\/)/ || /\/\// || /\/\.($|\/)/ || seen[$0]++ { bad=1 }
         END { exit (bad || !NR) }' ||
-       ! LC_ALL=C tar -tvzf "$archive" | awk '!/^[-d]/ {bad=1} END {exit bad}' ||
-       ! tar -xzf "$archive" -C "$dest"; then
+       ! LC_ALL=C tar -tvzf "$archive" | awk '!/^[-d]/ {bad=1} END {exit bad}'; then
         log_error "归档无效，或包含不支持的文件类型和路径"
         return 1
     fi
+)
+
+_extract_archive() (
+    set -o pipefail
+    local archive="$1" dest="$2" manifest
+    _archive_entries_valid "$archive" && tar -xzf "$archive" -C "$dest" || return 1
     if [ -e "$dest/SHA256SUMS" ]; then
         manifest="$dest/SHA256SUMS"
         if [ ! -s "$manifest" ] || ! _archive_checksums "$dest" | cmp -s - "$manifest"; then
@@ -5281,9 +5393,9 @@ _archive_config() (
     for f in "$PROFILES_DIR" "$SSL_DIR" "$FLEET_DATA_DIR" "$STATS_DIR"; do
         [ -d "$f" ] || continue
         if [ "$f" = "$STATS_DIR" ]; then
-            { _lock_fd 9 && cp -a "$f" "$tmp/"; } 9>"$f/.traffic.lock" || return 1
+            _traffic_locked cp -Rp "$f" "$tmp/" || return 1
         else
-            cp -a "$f" "$tmp/" || return 1
+            cp -Rp "$f" "$tmp/" || return 1
         fi
     done
     find "$tmp" -name '*.lock' -type f -exec rm -f -- {} + || return 1
@@ -5298,12 +5410,16 @@ _archive_config() (
         printf 'version=%s\ndate=%s\nhostname=%s\n' "$VERSION" "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" \
             "$(hostname 2>/dev/null || echo unknown)" > "$tmp/backup_meta.txt" || return 1
     else
+        if [ "$kind" = migrate ] && [ ! -s "$tmp/settings.conf" ] && [ ! -s "$tmp/secrets.conf" ]; then
+            log_error "缺少可迁移的配置或密钥，已取消导出"
+            return 1
+        fi
         echo "v$VERSION" > "$tmp/MIGRATE_VERSION" || return 1
     fi
     _archive_checksums "$tmp" > "$tmp/SHA256SUMS" || return 1
     archive=$(_mktemp "$dir") || return 1
     local -a entries=("$tmp"/*)
-    tar -czf "$archive" -C "$tmp" "${entries[@]##*/}" && tar -tzf "$archive" >/dev/null ||
+    tar -czf "$archive" -C "$tmp" "${entries[@]##*/}" && _archive_entries_valid "$archive" ||
         { log_error "创建归档失败"; return 1; }
     if [ -n "$explicit" ]; then
         [ ! -d "$explicit" ] && mv -f "$archive" "$explicit" || return 1
@@ -5331,12 +5447,12 @@ _migrate_import_locked() {
     [ -f "$file" ] || { log_error "未找到迁移归档 $file"; return 1; }
     tmp=$(mktemp -d) || return 1
     if ! _extract_archive "$file" "$tmp" ||
-       { [ ! -f "$tmp/settings.conf" ] && [ ! -f "$tmp/secrets.conf" ]; }; then
+       { [ ! -s "$tmp/settings.conf" ] && [ ! -s "$tmp/secrets.conf" ]; }; then
         log_error "迁移归档无效"
         rm -rf "$tmp"
         return 1
     fi
-    before=$(_archive_config migrate "$BACKUP_DIR/pre-migrate-$(date +%s)") ||
+    before=$(_archive_config safety "$BACKUP_DIR/pre-migrate-$(date +%s)") ||
         { rm -rf "$tmp"; return 1; }
     log_info "当前状态已备份到 $before"
     local -a MIGRATION_FILES=("${MIGRATION_FILES[@]}" "$INSTALL_DIR/connection.log")
@@ -5658,6 +5774,25 @@ backup_autoclean() {
 # ── 密钥 Templates ──
 _TEMPLATES_FILE="${INSTALL_DIR}/templates.conf"
 
+_template_write_locked() (
+    local op="$1" name="$2" tmp
+    mkdir -p "$INSTALL_DIR" || return 1
+    [ ! -d "$_TEMPLATES_FILE" ] || return 1
+    tmp=$(_mktemp "$INSTALL_DIR") || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    if [ -f "$_TEMPLATES_FILE" ]; then
+        awk -F'|' -v key="$name" -v op="$op" '
+            ("x" $1) == ("x" key) { found=1; next }
+            { print }
+            END { if (op == "delete" && !found) exit 1 }
+        ' "$_TEMPLATES_FILE" > "$tmp" || return 1
+    elif [ "$op" = delete ]; then
+        return 1
+    fi
+    if [ "$op" = save ]; then printf '%s\n' "$3" >> "$tmp" || return 1; fi
+    chmod 600 "$tmp" && mv "$tmp" "$_TEMPLATES_FILE" || return 1
+)
+
 template_save() {
     check_root
     local name="$1" conns="${2:-0}" ips="${3:-0}" quota="${4:-0}" expires="${5:-0}" notes="${6:-}"
@@ -5671,15 +5806,13 @@ template_save() {
     if [[ "$quota" =~ ^[0-9]+$ ]]; then
         quota_bytes="$quota"
     else
-        quota_bytes=$(parse_human_bytes "$quota" 2>/dev/null) || quota_bytes="0"
+        quota_bytes=$(parse_human_bytes "$quota" 2>/dev/null) || { log_error "模板配额格式无效"; return 1; }
     fi
 
-    mkdir -p "$INSTALL_DIR"
-    touch "$_TEMPLATES_FILE"; chmod 600 "$_TEMPLATES_FILE"
-    local tmp; tmp=$(_mktemp) || return 1
-    grep -v "^${name}|" "$_TEMPLATES_FILE" > "$tmp" 2>/dev/null || true
-    echo "${name}|${conns}|${ips}|${quota_bytes}|${expires}|${notes}" >> "$tmp"
-    mv "$tmp" "$_TEMPLATES_FILE"; chmod 600 "$_TEMPLATES_FILE"
+    _secret_expiry "$expires" >/dev/null || { log_error "模板到期时间无效"; return 1; }
+    [[ "$notes" != *[$'\r\n']* ]] || { log_error "模板备注不能包含换行"; return 1; }
+    ipqos_locked _template_write_locked save "$name" "$name|$conns|$ips|$quota_bytes|$expires|$notes" ||
+        { log_error "模板保存失败"; return 1; }
     log_success "模板 '${name}' 已保存：连接数=${conns}，IP 数=${ips}，配额=${quota}，到期时间=${expires:-永不过期}"
 }
 
@@ -5709,10 +5842,9 @@ template_delete() {
     [ -z "$name" ] && { log_error "用法： mtproxymax template delete <name>"; return 1; }
     [ -f "$_TEMPLATES_FILE" ] || { log_error "尚未保存任何模板"; return 1; }
 
-    local tmp; tmp=$(_mktemp) || return 1
-    grep -v "^${name}|" "$_TEMPLATES_FILE" > "$tmp" 2>/dev/null || true
-    mv "$tmp" "$_TEMPLATES_FILE"; chmod 600 "$_TEMPLATES_FILE"
-    log_success "Template '${name}' deleted"
+    [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "模板名称无效"; return 1; }
+    ipqos_locked _template_write_locked delete "$name" || { log_error "模板不存在或删除失败"; return 1; }
+    log_success "模板 '${name}' 已删除"
 }
 
 # Apply a template to an existing secret
@@ -7481,7 +7613,7 @@ _snapshot_save_locked() {
     done
     [ "${#entries[@]}" -gt 0 ] || { log_error "没有可保存的配置"; return 1; }
     tmp=$(_mktemp "$snap_dir") || return 1
-    if ! tar -czf "$tmp" -C "$INSTALL_DIR" "${entries[@]}" || ! mv -f "$tmp" "$target"; then
+    if ! tar -czf "$tmp" -C "$INSTALL_DIR" "${entries[@]}" || ! _archive_entries_valid "$tmp" || ! mv -f "$tmp" "$target"; then
         rm -f "$tmp"
         log_error "创建快照失败"
         return 1
@@ -7852,12 +7984,16 @@ run_traffic_reset_global() {
         [[ "${confirm,,}" =~ ^y ]] || { log_error "已取消。"; return 0; }
     fi
     
-    local _stats_dir="${INSTALL_DIR}/relay_stats"
-    mkdir -p "$_stats_dir"
-    
+    _traffic_locked _reset_global_traffic_locked
+}
+
+_reset_global_traffic_locked() {
+    local _stats_dir="$STATS_DIR"
+    [ ! -e "$_stats_dir/.restore_pending" ] || { log_error "请先重启代理以完成恢复"; return 1; }
+    mkdir -p "$_stats_dir" || return 1
     log_info "正在获取当前实时指标基线..."
     local _metrics
-    if ! _metrics=$(curl -fsS --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null | _normalize_byte_metrics); then
+    if ! _metrics=$(_traffic_metrics); then
         log_error "无法重置流量：实时指标不可用。"
         return 1
     fi
@@ -7867,28 +8003,19 @@ run_traffic_reset_global() {
     cur_in=${cur_in:-0}; cur_out=${cur_out:-0}
     
     log_info "正在重置累计计数器..."
-    exec 9>"${_stats_dir}/.traffic.lock"
-    if ! _lock_fd 9; then
-        log_error "无法获取流量锁，守护进程可能正忙。"
-        exec 9>&-
-        return 1
-    fi
-    
     local _tmp
-    _tmp=$(_mktemp "$_stats_dir") || { exec 9>&-; return 1; }
+    _tmp=$(_mktemp "$_stats_dir") || return 1
     echo "0|0" > "$_tmp"
     chmod 600 "$_tmp"
     mv "$_tmp" "${_stats_dir}/cumulative_traffic"
 
-    _tmp=$(_mktemp "$_stats_dir") || { exec 9>&-; return 1; }
+    _tmp=$(_mktemp "$_stats_dir") || return 1
     echo "${cur_in}|${cur_out}" > "$_tmp"
     chmod 600 "$_tmp"
     mv "$_tmp" "${_stats_dir}/global_traffic_snapshot"
 
     printf 'global|%s|%s\n' "$cur_in" "$cur_out" >> "${_stats_dir}/.traffic_reset_pending"
     chmod 600 "${_stats_dir}/.traffic_reset_pending" 2>/dev/null || true
-    
-    exec 9>&-
     
     audit_log "Global traffic reset to 0 (baseline: ${cur_in}|${cur_out})"
     log_success "全局流量已成功重置！"
@@ -11456,7 +11583,7 @@ self_update() {
 
     # Always regenerate and restart Telegram bot service to apply latest daemon code
     if [ "${TELEGRAM_ENABLED:-}" = "true" ]; then
-        telegram_generate_service_script
+        telegram_generate_service_script || { log_error "Telegram 守护脚本生成失败，已取消重启"; return 1; }
         if telegram_restart_service; then
             log_success "Telegram 机器人服务已重启"
         else
@@ -12317,7 +12444,7 @@ backup_cloud_push() {
     load_cloud_backup_config
     [ "${CLOUD_BACKUP_ENABLED}" = "true" ] || return 0
     local latest_tar="${1:-}"
-    if [ -z "$latest_tar" ] || [ ! -f "$latest_tar" ]; then
+    if [ -z "$latest_tar" ]; then
         latest_tar=$(ls -t "${BACKUP_DIR:-${INSTALL_DIR}/backups}"/mtproxymax-*.tar.gz* 2>/dev/null | head -1)
     fi
     [ -z "$latest_tar" ] || [ ! -f "$latest_tar" ] && { log_error "未找到可上传的备份归档。"; return 1; }
@@ -12901,17 +13028,20 @@ telegram_setup_wizard() {
     press_any_key
 }
 
-telegram_generate_service_script() {
-    local script_path="${INSTALL_DIR}/mtproxymax-telegram.sh"
+telegram_generate_service_script() (
+    local destination="$INSTALL_DIR/mtproxymax-telegram.sh" script_path
+    [ ! -d "$destination" ] || return 1
+    script_path=$(_mktemp "$INSTALL_DIR") || return 1
+    trap 'rm -f -- "$script_path"' EXIT
 
-    cat > "$script_path" << 'TELEGRAM_SCRIPT'
+    cat > "$script_path" << 'TELEGRAM_SCRIPT' || return 1
 #!/bin/bash
 # MTProxyMax Telegram Bot Service
 # Auto-generated — do not edit manually
 
 TELEGRAM_SCRIPT
     printf 'INSTALL_DIR=%q\nVERSION=%q\n' "$INSTALL_DIR" "$VERSION" >> "$script_path" || return 1
-    cat >> "$script_path" << 'TELEGRAM_SCRIPT'
+    cat >> "$script_path" << 'TELEGRAM_SCRIPT' || return 1
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
 SECRETS_FILE="${INSTALL_DIR}/secrets.conf"
 OFFSET_FILE="${INSTALL_DIR}/relay_stats/tg_offset"
@@ -12921,8 +13051,8 @@ PID_FILE="${INSTALL_DIR}/mtproxymax-telegram.pid"
 # manager script, so helpers used by Telegram command handlers must be defined
 # here as well.
 TELEGRAM_SCRIPT
-    declare -f _normalize_byte_metrics _persist_traffic >> "$script_path" || return 1
-    cat >> "$script_path" << 'TELEGRAM_SCRIPT'
+    declare -f _normalize_byte_metrics _valid_byte_metrics _traffic_metrics _traffic_locked _persist_traffic >> "$script_path" || return 1
+    cat >> "$script_path" << 'TELEGRAM_SCRIPT' || return 1
 format_bytes() {
     local bytes="${1:-0}"
     [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
@@ -13639,15 +13769,16 @@ _lock_fd() {
 }
 
 save_traffic() {
+    _traffic_locked _daemon_traffic_locked _save_traffic_locked ||
+        { echo "mtproxymax: traffic not saved" >&2; return 1; }
+}
+
+_daemon_traffic_locked() {
     local dir="${INSTALL_DIR}/relay_stats"
     mkdir -p "$dir" || return 1
-    {
-        if ! _lock_fd 9 || ! apply_pending_traffic_resets defer ||
-           ! _save_traffic_locked "$dir"; then
-            echo "mtproxymax: traffic not saved" >&2
-            return 1
-        fi
-    } 9>"$dir/.traffic.lock"
+    apply_pending_traffic_resets defer || return 1
+    [ ! -e "$dir/.restore_pending" ] || return 0
+    "$1" "$dir"
 }
 
 _save_traffic_locked() {
@@ -13655,23 +13786,15 @@ _save_traffic_locked() {
 }
 
 update_traffic() {
-    local dir="${INSTALL_DIR}/relay_stats"
-    mkdir -p "$dir" || return 1
-    {
-        if ! _lock_fd 9 || ! apply_pending_traffic_resets defer ||
-           ! _update_traffic_locked "$dir"; then
-            echo "mtproxymax: traffic update failed" >&2
-            return 1
-        fi
-    } 9>"$dir/.traffic.lock"
+    _traffic_locked _daemon_traffic_locked _update_traffic_locked ||
+        { echo "mtproxymax: traffic update failed" >&2; return 1; }
 }
 
 _update_traffic_locked() {
     local _pu _pi _po label secret created enabled _mc _mi _q _ex _notes _adtag
     # Fetch metrics once for both global and per-user stats
     local _metrics
-    _metrics=$(curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null | _normalize_byte_metrics) || true
-    [ -z "$_metrics" ] && return 0
+    _metrics=$(_traffic_metrics "${_prev_total_in:-0}" "${_prev_total_out:-0}") || return 1
     local cur_in cur_out
     cur_in=$(echo "$_metrics"|awk '/^telemt_user_octets_from_client_total\{/{s+=$NF}END{printf "%.0f",s}')
     cur_out=$(echo "$_metrics"|awk '/^telemt_user_octets_to_client_total\{/{s+=$NF}END{printf "%.0f",s}')
@@ -16769,7 +16892,7 @@ while true; do
     _report_interval=$(( ${TELEGRAM_INTERVAL:-6} * 3600 ))
     # Update traffic counters every 60 seconds (always, even if bot is disabled)
     _now=$(date +%s)
-    if [ $((_now - _last_traffic_update)) -ge 60 ] && is_running; then
+    if [ $((_now - _last_traffic_update)) -ge 60 ] && [ ! -e "$INSTALL_DIR/relay_stats/.restore_pending" ] && is_running; then
         _last_traffic_update=$_now
         # Deliberately not silenced: save_traffic() reports a failed lock on stderr, and
         # discarding that is what let unpersisted counters go unnoticed in production.
@@ -16814,15 +16937,16 @@ while true; do
     fi
 
     # Quota enforcement + expiry checks every 5 min (runs even if Telegram is disabled)
-    if [ $((_now - _last_enforcement)) -ge 300 ]; then
+    if [ $((_now - _last_enforcement)) -ge 300 ] && [ ! -e "$INSTALL_DIR/relay_stats/.restore_pending" ]; then
         _last_enforcement=$_now
 
         # Periodic tasks: monthly quota reset, auto-rotate, backup autoclean
-        "${INSTALL_DIR}/mtproxymax" sweep &>/dev/null &
+        "${INSTALL_DIR}/mtproxymax" sweep 7>&- &>/dev/null &
 
         # Quota enforcement (auto-disable secrets that exceeded quota)
         _quota_file="${INSTALL_DIR}/relay_stats/.quota_alerts_sent"
-        [ -f "$SECRETS_FILE" ] && while IFS='|' read -r label secret created enabled _mc _mi _q _ex _notes _adtag || [ -n "$label" ]; do
+        [ ! -s "$INSTALL_DIR/relay_stats/.traffic_reset_pending" ] && [ -f "$SECRETS_FILE" ] &&
+        while IFS='|' read -r label secret created enabled _mc _mi _q _ex _notes _adtag || [ -n "$label" ]; do
             [[ "$label" =~ ^# ]] && continue
             [ -z "$label" ] || [ "$_q" = "0" ] || [ -z "$_q" ] && continue
             [ "$enabled" != "true" ] && continue
@@ -16906,8 +17030,9 @@ while true; do
 done
 TELEGRAM_SCRIPT
 
-    chmod +x "$script_path"
-}
+    bash -n "$script_path" && grep -qx '# Main loop' "$script_path" &&
+        chmod 700 "$script_path" && mv "$script_path" "$destination" || return 1
+)
 
 # Stop the Telegram bot service on whichever init system is present
 telegram_stop_service() {
@@ -18626,11 +18751,30 @@ instance_list() {
 # ── Backup / Restore ────────────────────────────────────────
 
 create_backup() {
-    local path
-    path=$(ipqos_locked _archive_config backup "$BACKUP_DIR/mtproxymax-$(date '+%Y%m%d-%H%M%S')") ||
-        { log_error "备份创建失败"; return 1; }
-    log_success "备份已创建：$path"
-    backup_cloud_push "$path" 2>/dev/null || true
+    local path="" pending="$INSTALL_DIR/.pending_cloud_backup" name="" today
+    today=$(date +%Y%m%d) || return 1
+    # Retry today's failed upload without generating a full backup every five minutes.
+    if [ "${1:-}" = scheduled ] && [ -f "$pending" ]; then
+        read -r name < "$pending" || name=""
+        if [[ "$name" =~ ^mtproxymax-$today-[0-9]{6}(-[0-9]+)?\.tar\.gz$ ]] &&
+           [ -f "$BACKUP_DIR/$name" ] && [ ! -L "$BACKUP_DIR/$name" ]; then
+            path="$BACKUP_DIR/$name"
+        fi
+    fi
+    if [ -z "$path" ]; then
+        path=$(ipqos_locked _archive_config backup "$BACKUP_DIR/mtproxymax-$(date '+%Y%m%d-%H%M%S')") ||
+            { log_error "备份创建失败"; return 1; }
+        log_success "备份已创建：$path"
+    fi
+    if ! backup_cloud_push "$path"; then
+        log_warn "本地备份已保留，云端上传失败" >&2
+        if [ "${1:-}" = scheduled ]; then
+            printf '%s\n' "${path##*/}" > "$pending" || log_warn "记录待上传备份失败"
+            return 1
+        fi
+    elif [ "${1:-}" = scheduled ]; then
+        rm -f "$pending" || return 1
+    fi
     printf '%s\n' "$path"
 }
 
@@ -18669,19 +18813,13 @@ _restore_backup_locked() (
     trap 'rm -rf -- "$work"' EXIT
     _extract_archive "$backup_file" "$work" || return 1
     [ -f "$work/settings.conf" ] || { log_error "备份中缺少 settings.conf"; return 1; }
-    if [ -f "$work/secret_ip_limits.conf" ]; then
-        (
-            if [ -f "$work/secrets.conf" ]; then SECRETS_FILE="$work/secrets.conf"; fi
-            IP_RATES_FILE="$work/secret_ip_limits.conf"
-            load_secrets && ipqos_validate_labels
-        ) || return 1
-    fi
+    _validate_restore_policy "$work" || return 1
     if [ -s "$SETTINGS_FILE" ]; then
         create_backup >/dev/null || { log_error "无法备份当前配置，已取消恢复"; return 1; }
     else
         # Recovery must still be possible when settings.conf itself was lost.
         local before
-        before=$(_archive_config migrate "$BACKUP_DIR/pre-restore-$(date +%s)") ||
+        before=$(_archive_config safety "$BACKUP_DIR/pre-restore-$(date +%s)") ||
             { log_error "无法备份剩余配置，已取消恢复"; return 1; }
         log_info "现有文件已备份到 $before"
     fi
@@ -19782,8 +19920,11 @@ cli_main() {
                 _cb_now=$(date +%s)
                 [ -f "${INSTALL_DIR}/.last_cloud_backup_epoch" ] && _cb_last=$(cat "${INSTALL_DIR}/.last_cloud_backup_epoch" 2>/dev/null || echo 0)
                 if [ $((_cb_now - _cb_last)) -ge 86400 ]; then
-                    create_backup >/dev/null 2>&1 || true
-                    echo "$_cb_now" > "${INSTALL_DIR}/.last_cloud_backup_epoch" 2>/dev/null || true
+                    if create_backup scheduled >/dev/null; then
+                        echo "$_cb_now" > "${INSTALL_DIR}/.last_cloud_backup_epoch" || log_warn "备份时间记录失败"
+                    else
+                        log_warn "自动备份失败，下次维护时将重试" >&2
+                    fi
                 fi
             fi
             [ "${BACKUP_RETENTION_DAYS:-30}" -gt 0 ] 2>/dev/null && backup_autoclean "${BACKUP_RETENTION_DAYS}" >/dev/null 2>&1
