@@ -75,13 +75,13 @@ assert_scope '_rl_h _rl_p _rl_l _rl_e _rl_ls _rl_st' load_replication
 assert_eq 'replication still populates shared arrays' node.example "${REPL_HOSTS[*]}"
 assert_scope 'parts part' validate_domain 'example.com,example.org'
 assert_scope '_l _i _o _li _lo _lc' _load_all_cumulative_user_stats
-assert_eq 'batch cumulative input includes live delta' 1110 "${_batch_cum_in[alice]}"
+assert_eq 'batch cumulative input includes live deltas from both instances' 1230 "${_batch_cum_in[alice]}"
 assert_scope 'label secret created enabled _l _i _o _mc _mi _q _ex _notes _adtag' flush_traffic_to_disk
-assert_eq 'flush persists user traffic' 'alice|1110|2320' "$(cat "$STATS_DIR/user_traffic")"
+assert_eq 'flush persists user traffic' 'alice|1230|2660' "$(cat "$STATS_DIR/user_traffic")"
 load_speed_limits
 assert_scope 'i' save_speed_limits
 assert_scope 'i' speed_limit_apply
-assert_eq 'HTB application visits configured classes' 3 "$TC_CLASS_COUNT"
+assert_eq 'HTB creates a download class for the configured port' 1 "$TC_CLASS_COUNT"
 assert_scope 'i' speed_limit_list
 
 # Real hot reload traverses traffic loading, instances, and HTB rule application.
@@ -119,7 +119,7 @@ printf '500|700\n' > "$TRAFFIC_FILE"
 printf '120|340\n' > "$STATS_DIR/global_traffic_snapshot"
 assert_scope '_ul _ui _uo' load_traffic
 assert_eq 'daemon loader updates shared global counters' '500|700|120|340' "$_cum_in|$_cum_out|$_prev_total_in|$_prev_total_out"
-assert_eq 'daemon loader updates shared user counters' '1110|2320' "${_cum_user_in[alice]}|${_cum_user_out[alice]}"
+assert_eq 'daemon loader updates shared user counters' '1230|2660' "${_cum_user_in[alice]}|${_cum_user_out[alice]}"
 
 printf '\n%d tests, %d failures\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

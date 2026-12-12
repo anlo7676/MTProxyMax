@@ -65,14 +65,14 @@ log_success() { :; }
 log_error() { LAST_ERROR="$*"; }
 audit_log() { :; }
 
-SECRETS_LABELS=(alice)
-SECRETS_ENABLED=(true)
+echo 'alice|11111111111111111111111111111111|1|true|0|0|0|0||' > "$SECRETS_FILE"
+load_secrets
 
 METRICS='# HELP test test
 telemt_user_octets_from_client{user="alice"} 120
 telemt_user_octets_to_client{user="alice"} 340'
 
-_fetch_metrics() { printf '%s\n' "$METRICS"; }
+# Exercise the normalizer before capturing a reset baseline.
 curl() { printf '%s\n' "$METRICS"; }
 
 echo "flock portability tests"
@@ -110,7 +110,7 @@ unset FAKE_FLOCK_HOLD
 # The bot daemon is emitted from a single-quoted heredoc and never sources the
 # manager, so every helper it calls has to be defined inside that heredoc. These two
 # helpers were added only to the manager, which left the generated daemon calling an
-# undefined _lock_fd: save_traffic() then returned 1 and persisted no counters at all.
+# undefined _lock_fd: traffic persistence then returned 1 and persisted no counters at all.
 # Everything above passes either way, because it exercises the manager, not the daemon.
 TEST_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DAEMON_FULL="$TEST_TMPDIR/daemon_full.sh"
@@ -129,7 +129,7 @@ assert_eq "daemon defines _lock_fd" "yes" \
 assert_eq "daemon defines _flock_supports_wait" "yes" \
     "$(grep -qE '^_flock_supports_wait\(\)' "$DAEMON_FULL" && echo yes || echo no)"
 
-# Exercise the daemon's own save_traffic(), not the manager's.
+# Exercise the daemon's own traffic persistence, not the manager's.
 DAEMON_HARNESS="$TEST_TMPDIR/daemon_save_traffic.sh"
 cat >"$DAEMON_HARNESS" <<'HARNESS_EOF'
 #!/bin/bash
@@ -142,7 +142,15 @@ _cum_in=700; _cum_out=900
 _cum_user_in=([alice]=11); _cum_user_out=([alice]=22)
 _prev_user_in=([alice]=1); _prev_user_out=([alice]=2)
 _prev_total_in=5; _prev_total_out=6
-save_traffic
+SECRETS_FILE="$INSTALL_DIR/secrets.conf"
+echo 'alice|11111111111111111111111111111111|1|true|0|0|0|0||' > "$SECRETS_FILE"
+curl() {
+    echo 'telemt_user_octets_from_client_total{user="alice"} 1'
+    echo 'telemt_user_octets_to_client_total{user="alice"} 2'
+    echo 'telemt_user_octets_from_client_total{user="bob"} 4'
+    echo 'telemt_user_octets_to_client_total{user="bob"} 4'
+}
+update_traffic
 echo "rc=$?"
 HARNESS_EOF
 
@@ -156,7 +164,7 @@ daemon_file() { cat "$DAEMON_INSTALL/relay_stats/$1" 2>/dev/null; }
 # The daemon is the only writer of accounting in production, and this is the path
 # that silently stopped persisting on every distro, not just Alpine.
 _dout=$(daemon_run)
-assert_eq "daemon save_traffic succeeds under busybox flock" "rc=0" \
+assert_eq "daemon persistence succeeds under busybox flock" "rc=0" \
     "$(printf '%s\n' "$_dout" | grep '^rc=')"
 assert_eq "daemon wrote cumulative_traffic" "700|900" "$(daemon_file cumulative_traffic)"
 assert_eq "daemon wrote user_traffic" "alice|11|22" "$(daemon_file user_traffic)"
@@ -169,10 +177,10 @@ assert_eq "daemon wrote global_traffic_snapshot" "5|6" \
 FAKE_FLOCK_HOLD=1
 export FAKE_FLOCK_HOLD
 _dout=$(daemon_run)
-assert_eq "daemon save_traffic fails when the lock is held" "rc=1" \
+assert_eq "daemon persistence fails when the lock is held" "rc=1" \
     "$(printf '%s\n' "$_dout" | grep '^rc=')"
 assert_eq "daemon reports the failure on stderr" "yes" \
-    "$(printf '%s\n' "$_dout" | grep -q 'traffic not saved' && echo yes || echo no)"
+    "$(printf '%s\n' "$_dout" | grep -q 'traffic update failed' && echo yes || echo no)"
 unset FAKE_FLOCK_HOLD
 
 printf '\n%d tests, %d failures\n' "$TESTS_RUN" "$TESTS_FAILED"

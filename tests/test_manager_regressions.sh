@@ -23,6 +23,7 @@ if secret_set_limits alice 10 '' '' 2030-01-01Tbad; then exit 1; fi
 if secret_edit_note alice $'bad\nrow'; then exit 1; fi
 test "$before" = "$(cksum "$SECRETS_FILE" "$IP_RATES_FILE")"
 test "${SECRETS_MAX_CONNS[0]}" = 0
+_set_quota_suspension bob expiry 1
 secret_bulk_extend 3
 test "${SECRETS_ENABLED[0]}" = false
 test "${SECRETS_ENABLED[1]}" = true
@@ -106,19 +107,19 @@ echo '  PASS daemon path, nested replies and keyboard-preserving plain-text retr
     _cum_in=31; _cum_out=32; _prev_total_in=10; _prev_total_out=11
     _cum_user_in=([alice]=31); _cum_user_out=([alice]=32)
     _prev_user_in=([alice]=10); _prev_user_out=([alice]=11)
-    save_traffic
+    _traffic_locked _daemon_traffic_locked _save_traffic_locked
     before=$(cksum "$STATS_DIR"/{cumulative_traffic,user_traffic,user_traffic_snapshot,global_traffic_snapshot})
     _cum_in=999
     (
         mktemp() { return 1; }
-        if save_traffic; then exit 1; fi
+        if _traffic_locked _daemon_traffic_locked _save_traffic_locked; then exit 1; fi
     )
     (
         mv() {
             if [ "$2" = "$STATS_DIR/user_traffic_snapshot" ]; then return 1; fi
             command mv "$@"
         }
-        if save_traffic; then exit 1; fi
+        if _traffic_locked _daemon_traffic_locked _save_traffic_locked; then exit 1; fi
     )
     test "$before" = "$(cksum "$STATS_DIR"/{cumulative_traffic,user_traffic,user_traffic_snapshot,global_traffic_snapshot})"
     echo flush > "$STATS_DIR/.traffic_reset_pending"

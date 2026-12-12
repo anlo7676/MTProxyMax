@@ -16,17 +16,21 @@ echo 'alice|5' > "$IP_RATES_FILE"
 load_secrets
 before=$(cksum "$SECRETS_FILE" "$IP_RATES_FILE")
 (
-    secret_reset_traffic() { touch "$INSTALL_DIR/reset"; }
+    mkdir -p "$STATS_DIR"
+    echo 'alice|7|3' > "$STATS_DIR/user_traffic"
+    _fetch_metrics() { echo 'telemt_user_octets_from_client_total{user="alice"} 7'; }
     for QUOTA_ENFORCEMENT_MODE in manager engine; do
         if fail=yes secret_reenable alice <<< y; then exit 1; fi
         test "$before" = "$(cksum "$SECRETS_FILE" "$IP_RATES_FILE")"
         test "${SECRETS_ENABLED[0]}" = false
-        test ! -f "$INSTALL_DIR/reset"
+        grep -qx 'alice|7|3' "$STATS_DIR/user_traffic"
+        test ! -s "$STATS_DIR/.traffic_reset_pending"
     done
     secret_reenable alice <<< y
-    test -f "$INSTALL_DIR/reset"
+    test ! -s "$STATS_DIR/user_traffic"
+    grep -qx 'user|alice|7|0' "$STATS_DIR/.traffic_reset_pending"
 )
-echo '  PASS failed re-enable rolls back both engine modes before touching quota'
+echo '  PASS failed re-enable rolls back both engine modes including quota counters'
 
 load_secrets
 before=$(cksum "$SECRETS_FILE")

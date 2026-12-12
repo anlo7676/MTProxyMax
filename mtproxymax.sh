@@ -707,7 +707,7 @@ save_settings() {
     mkdir -p "$INSTALL_DIR"
 
     local tmp
-    tmp=$(_mktemp) || { log_error "无法创建临时文件"; return 1; }
+    tmp=$(_mktemp "$INSTALL_DIR") || { log_error "无法创建临时文件"; return 1; }
 
     # Sanitize string variables against single quotes and carriage returns
     TELEGRAM_SERVER_LABEL="${TELEGRAM_SERVER_LABEL//\'/}"
@@ -716,7 +716,7 @@ save_settings() {
     PROXY_DOMAIN="${PROXY_DOMAIN//\'/}"
     BLOCKLIST_COUNTRIES="${BLOCKLIST_COUNTRIES//\'/}"
 
-    cat > "$tmp" << SETTINGS_EOF
+    cat > "$tmp" << SETTINGS_EOF || { rm -f "$tmp"; return 1; }
 # MTProxyMax 设置 — v${VERSION}
 # Generated: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
 # DO NOT EDIT MANUALLY — use 'mtproxymax' to change settings
@@ -792,6 +792,7 @@ REPLICATION_DELETE_EXTRA='${REPLICATION_DELETE_EXTRA}'
 REPLICATION_SSH_KEY_PATH='${REPLICATION_SSH_KEY_PATH}'
 REPLICATION_EXCLUDE='${REPLICATION_EXCLUDE}'
 REPLICATION_RESTART_ON_CHANGE='${REPLICATION_RESTART_ON_CHANGE}'
+REPLICATION_LOG='${REPLICATION_LOG}'
 # Cloudflare Dynamic DNS (DDNS)
 DDNS_ENABLED='${DDNS_ENABLED}'
 DDNS_CF_TOKEN='${DDNS_CF_TOKEN}'
@@ -815,8 +816,7 @@ COVER_SHIELD_ENABLED='${COVER_SHIELD_ENABLED}'
 COVER_FALLBACK_TARGET='${COVER_FALLBACK_TARGET}'
 SETTINGS_EOF
 
-    chmod 600 "$tmp"
-    mv "$tmp" "$SETTINGS_FILE"
+    chmod 600 "$tmp" && mv "$tmp" "$SETTINGS_FILE" || { rm -f "$tmp"; return 1; }
 }
 
 load_settings() {
@@ -1275,14 +1275,15 @@ _engine_install() {
     fi
     if $perform_preflight; then engine_preflight "$work/candidate" "$ENGINE_CANDIDATE" || return 1; fi
     _engine_stage_instances || return 1
+    # Replacement may stop secondary listeners before replacing the primary.
+    if $running && [ "${traffic_prepared:-false}" != true ] && [ "${restoring_traffic:-false}" != true ] && [ ! -e "$STATS_DIR/.restore_pending" ]; then
+        flush_traffic_to_disk || log_warn "引擎切换前未能保存流量计数"
+    fi
     if [ "$mode" = restart ] || [ "${restoring_instances:-false}" = true ] ||
        [ "${#IP_RATES[@]}" -gt 0 ] || [ "${#targets[@]}" -gt 0 ]; then
         _engine_prepare_instances || return 1
     fi
 
-    if $running && [ "${restoring_traffic:-false}" != true ] && [ ! -e "$STATS_DIR/.restore_pending" ]; then
-        flush_traffic_to_disk || log_warn "引擎切换前未能保存流量计数"
-    fi
     if $replace && $launch; then
         if $running; then
             docker stop --timeout 10 "$CONTAINER_NAME" >/dev/null || return 1
@@ -1487,7 +1488,7 @@ _engine_upgrade_locked() {
     _engine_apply_locked update "$1" || return 1
     if is_proxy_running; then
         apply_firewall_rules 2>/dev/null || true
-        speed_limit_apply 2>/dev/null || true
+        speed_limit_apply || log_warn "HTB 规则未应用，请检查网卡队列和 tc"
     fi
 }
 
@@ -2316,10 +2317,7 @@ get_enabled_labels_quoted() {
 
 IPTABLES_CHAIN="MTPROXY_STATS"
 _TRACKED_PORT=""
-_METRICS_CACHE=""
-_METRICS_CACHE_AGE=0
-
-# Fetch Prometheus metrics (cached for 2 seconds to avoid hammering)
+# Callers rendering a report pass one scrape to both global and user views.
 _normalize_byte_metrics() {
     awk '
         /^telemt_user_octets_(from|to)_client_total\{/ {
@@ -2340,28 +2338,23 @@ _normalize_byte_metrics() {
 
 _fetch_metrics() {
     [ ! -e "$STATS_DIR/.restore_pending" ] || return 1
-    _fetch_metrics_raw | _normalize_byte_metrics
+    local m
+    m=$(_fetch_metrics_raw | _normalize_byte_metrics) || m=""
+    _merge_instance_metrics "$m" "${1:-}"
 }
 
 _fetch_metrics_raw() {
-    local now
-    now=$(date +%s)
-    if [ -n "$_METRICS_CACHE" ] && [ $((now - _METRICS_CACHE_AGE)) -lt 2 ]; then
-        echo "$_METRICS_CACHE"
-        return 0
+    local scrape="" mport="${PROXY_METRICS_PORT:-9090}"
+    scrape=$(curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:${mport}/metrics" 2>/dev/null) || scrape=""
+    if [ -z "$scrape" ]; then
+        scrape=$(curl -fsS --noproxy '*' --max-time 2 "http://localhost:${mport}/metrics" 2>/dev/null) || scrape=""
     fi
-    local mport="${PROXY_METRICS_PORT:-9090}"
-    _METRICS_CACHE=$(curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:${mport}/metrics" 2>/dev/null) || _METRICS_CACHE=""
-    if [ -z "$_METRICS_CACHE" ]; then
-        _METRICS_CACHE=$(curl -fsS --noproxy '*' --max-time 2 "http://localhost:${mport}/metrics" 2>/dev/null) || _METRICS_CACHE=""
-    fi
-    if [ -z "$_METRICS_CACHE" ] && [ "${ENGINE_MODE:-docker}" = "docker" ] && command -v docker &>/dev/null; then
+    if [ -z "$scrape" ] && [ "${ENGINE_MODE:-docker}" = "docker" ] && command -v docker &>/dev/null; then
         local _cip
         _cip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' mtproxymax 2>/dev/null | head -1)
-        [ -n "$_cip" ] && _METRICS_CACHE=$(curl -fsS --noproxy '*' --max-time 2 "http://${_cip}:${mport}/metrics" 2>/dev/null) || _METRICS_CACHE=""
+        [ -n "$_cip" ] && scrape=$(curl -fsS --noproxy '*' --max-time 2 "http://${_cip}:${mport}/metrics" 2>/dev/null) || scrape=""
     fi
-    _METRICS_CACHE_AGE=$now
-    [ -n "$_METRICS_CACHE" ] && echo "$_METRICS_CACHE" && return 0
+    [ -n "$scrape" ] && echo "$scrape" && return 0
     return 1
 }
 
@@ -2520,7 +2513,8 @@ get_cumulative_proxy_stats() {
         echo "$saved_in $saved_out 0"
         return 0
     fi
-    if ! metrics=$(_traffic_metrics "$snap_in" "$snap_out") ||
+    if [ "$#" -gt 0 ]; then metrics="$1"; else metrics=$(_traffic_metrics "$snap_in" "$snap_out") || metrics=""; fi
+    if ! _valid_byte_metrics "$metrics" "$snap_in" "$snap_out" ||
        ! sample=$(_global_sample "$metrics" "$snap_in" "$snap_out"); then
         echo "$saved_in $saved_out 0"
         return 0
@@ -2566,7 +2560,7 @@ _load_all_cumulative_user_stats() {
     local _m=""
     local paused=false
     _quota_paused && paused=true
-    _m=$(_fetch_metrics 2>/dev/null) || _m=""
+    if [ "$#" -gt 0 ]; then _m="$1"; else _m=$(_fetch_metrics 2>/dev/null) || _m=""; fi
 
     # Extract all per-user stats in a single awk pass
     if [ -n "$_m" ]; then
@@ -2722,10 +2716,83 @@ _quota_paused() {
     return 1
 }
 
+# Fold independent engine counters into monotonic per-label series. Each row
+# records label|listener|direction|raw|lifetime. Disconnected instances retain
+# their own baseline, so a restart of one cannot charge traffic from another.
+_merge_instance_metrics() {
+    local primary="$1" strict="${2:-}" db="$INSTALL_DIR/relay_stats/instance_counters"
+    local config="${INSTANCES_FILE:-$INSTALL_DIR/instances.conf}" port mp enabled rest extra streams="" have=false
+    if [ ! -s "$config" ] && [ ! -s "$db" ]; then
+        [ -n "$primary" ] || return 1
+        printf '%s\n' "$primary"
+        return
+    fi
+    local -A seen=()
+    seen["${PROXY_METRICS_PORT:-9090}"]=1
+    if _valid_byte_metrics "$primary"; then
+        streams=$'# source main\n'"$primary"$'\n'
+        have=true
+    elif [ "$strict" = strict ]; then
+        return 1
+    fi
+    if [ -s "$config" ]; then
+        while IFS='|' read -r port mp enabled rest || [ -n "$port" ]; do
+            [[ "$port" =~ ^[0-9]+$ && "${enabled:-true}" = true ]] || continue
+            mp=${mp:-9091}
+            [[ "$mp" =~ ^[1-9][0-9]{0,4}$ && "$mp" -le 65535 && -z "${seen[$mp]:-}" ]] || return 1
+            seen[$mp]=1
+            if extra=$(curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:$mp/metrics" 2>/dev/null | _normalize_byte_metrics) &&
+                _valid_byte_metrics "$extra"; then
+                streams+="# source $port"$'\n'"$extra"$'\n'
+                have=true
+            elif [ "$strict" = strict ]; then
+                return 1
+            fi
+        done < "$config"
+    fi
+    $have || return 1
+    [ -f "$db" ] || db=/dev/null
+    awk '
+        FILENAME==ARGV[1] {
+            split($0,a,"[|]")
+            if(a[1]~/^[A-Za-z0-9_-]+$/ && a[2]~/^(main|[0-9]+)$/ && a[3]~/^(from|to)$/ &&
+               a[4]~/^[0-9]+$/ && a[5]~/^[0-9]+$/) {
+                k=a[1] "|" a[2] "|" a[3]; prev[k]=a[4]+0; total[k]=a[5]+0
+            }
+            next
+        }
+        /^# source (main|[0-9]+)$/ {src=$3; next}
+        /^telemt_user_octets_(from|to)_client_total\{/ {
+            match($0,/[{,]user="[^"]+"/)
+            name=substr($0,RSTART+7,RLENGTH-8)
+            dir=($0~/^telemt_user_octets_from_/ ? "from" : "to")
+            raw[name "|" src "|" dir]+=$NF
+            next
+        }
+        /^# mtpm-counter / {next}
+        src=="main" || /^telemt_user_connections_current\{/ {print}
+        END {
+            for(k in raw) {
+                total[k]+=(raw[k]<prev[k] ? raw[k] : raw[k]-prev[k])
+                prev[k]=raw[k]
+            }
+            for(k in total) {
+                split(k,a,"[|]"); sum[a[1] "|" a[3]]+=total[k]
+                printf "# mtpm-counter %s|%.0f|%.0f\n",k,prev[k],total[k]
+            }
+            for(k in sum) {
+                split(k,a,"[|]")
+                printf "telemt_user_octets_%s_client_total{user=\"%s\"} %.0f\n",a[2],a[1],sum[k]
+            }
+        }
+    ' "$db" - <<< "$streams"
+}
+
 _traffic_metrics() {
     local raw normalized
-    raw=$(curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null) || return 1
+    raw=$(curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null) || raw=""
     normalized=$(_normalize_byte_metrics <<< "$raw") || return 1
+    normalized=$(_merge_instance_metrics "$normalized" "${3:-}") || return 1
     _valid_byte_metrics "$normalized" "${1:-0}" "${2:-0}" || return 1
     _complete_byte_metrics "$normalized"
 }
@@ -2831,6 +2898,7 @@ _persist_traffic() (
     local -a files=(cumulative_traffic user_traffic user_traffic_snapshot global_traffic_snapshot)
     if [ "$mode" = flush ]; then files+=(.traffic_reset_pending); fi
     if [ -n "${global_sample:-}" ]; then files+=(global_user_snapshot); fi
+    if [[ "${_metrics:-}" == *"# mtpm-counter "* ]]; then files+=(instance_counters); fi
     tmp=$(mktemp -d "$dir/.traffic.XXXXXX") || return 1
     trap 'rm -rf -- "$tmp"' EXIT
     for f in "${files[@]}"; do
@@ -2860,6 +2928,9 @@ _persist_traffic() (
     fi
     if [ -n "${global_sample:-}" ]; then
         sed '1d' <<< "$global_sample" > "$tmp/global_user_snapshot" || return 1
+    fi
+    if [[ "${_metrics:-}" == *"# mtpm-counter "* ]]; then
+        sed -n 's/^# mtpm-counter //p' <<< "$_metrics" > "$tmp/instance_counters" || return 1
     fi
     _publish_traffic
 )
@@ -3279,9 +3350,11 @@ _secret_rotate_locked() {
         log_error "无法生成密钥"
         return 1
     fi
+    local reason
+    reason=$(_suspension_reason "$label" "${SECRETS_CREATED[$idx]}")
     SECRETS_KEYS[$idx]="$new_secret"
     SECRETS_CREATED[$idx]="$(date +%s)"
-
+    if [ -n "$reason" ]; then _set_quota_suspension "$label" "$reason" "${SECRETS_CREATED[$idx]}" || return 1; fi
     save_secrets || return 1
     reload_proxy_config || return 1
 
@@ -3590,22 +3663,26 @@ _secret_reenable_locked() {
     _set_quota_suspension "$label" clear || return 1
     save_secrets || return 1
     load_settings || return 1
-    if [ "${QUOTA_ENFORCEMENT_MODE:-manager}" = engine ]; then
-        restart_proxy_container || return 1
-    else
-        reload_proxy_config || return 1
-    fi
-    # A failed engine transaction must never consume a requested quota reset.
     if [[ "$3" =~ ^[yY] ]]; then
-        secret_reset_traffic "$label" no_reload || log_warn "密钥已启用，但重置 '$label' 的流量计数器失败"
+        secret_reset_traffic "$label" no_reload || return 1
     fi
+    _apply_traffic_reset || return 1
     log_success "密钥 '$label' 已重新启用"
 }
 
 # A label, including the literal "all", always identifies one account here.
 secret_reset_traffic() {
-    _traffic_locked _reset_traffic_locked user "${1:-}" || return 1
-    _apply_traffic_reset "${2:-}"
+    if [ "${2:-}" = no_reload ] && [ "${_traffic_lock_held:-}" = true ]; then
+        _reset_traffic_locked user "${1:-}"
+    else
+        ipqos_locked _secret_change_locked _manual_reset_locked user "${1:-}" "${2:-}"
+    fi
+}
+
+_manual_reset_locked() {
+    local mode="$1"
+    _reset_traffic_locked "$mode" "${2:-}" || return 1
+    if [ "$mode" != global ]; then _apply_traffic_reset "${3:-}" || return 1; fi
 }
 
 _apply_traffic_reset() {
@@ -3632,14 +3709,20 @@ _reset_traffic_locked() (
         done
         $found || { log_error "密钥 '$label' 未找到"; return 1; }
     fi
-    if [ "$mode" = global ] || [ "$mode" = both ]; then files+=(cumulative_traffic global_traffic_snapshot global_user_snapshot); fi
+    if [ "$mode" = global ] || [ "$mode" = both ]; then
+        files+=(cumulative_traffic global_traffic_snapshot global_user_snapshot)
+    elif [ ! -e "$dir/global_user_snapshot" ]; then
+        # Preserve the legacy server baseline before changing the user baseline.
+        files+=(global_user_snapshot)
+    fi
     if [ "$mode" != global ]; then files+=(user_traffic user_traffic_snapshot .quota_alerts_sent); fi
     if [ "$mode" = user ] || [ "$mode" = users ]; then
-        metrics=$(_fetch_metrics | _normalize_byte_metrics) && _valid_byte_metrics "$metrics" &&
+        metrics=$(_fetch_metrics strict) && _valid_byte_metrics "$metrics" &&
             metrics=$(_complete_byte_metrics "$metrics") || { log_error "实时指标不可用"; return 1; }
     else
-        metrics=$(_traffic_metrics) || { log_error "实时指标不可用"; return 1; }
+        metrics=$(_traffic_metrics 0 0 strict) || { log_error "实时指标不可用"; return 1; }
     fi
+    if [[ "$metrics" == *"# mtpm-counter "* ]]; then files+=(instance_counters); fi
     mkdir -p "$dir" || return 1
     tmp=$(mktemp -d "$dir/.reset.XXXXXX") || return 1
     trap 'rm -rf -- "$tmp"' EXIT
@@ -3653,6 +3736,9 @@ _reset_traffic_locked() (
             awk -F'|' -v u="$label" '(":" $1)!=(":" u)' "$dir/$f" > "$tmp/$f" || return 1
         fi
     done
+    if [[ "$metrics" == *"# mtpm-counter "* ]]; then
+        sed -n 's/^# mtpm-counter //p' <<< "$metrics" > "$tmp/instance_counters" || return 1
+    fi
     if [ "$mode" = global ] || [ "$mode" = both ]; then
         local sample
         sample=$(_global_sample "$metrics") || return 1
@@ -3661,6 +3747,26 @@ _reset_traffic_locked() (
         echo '0|0' > "$tmp/cumulative_traffic" &&
             echo "$totals" > "$tmp/global_traffic_snapshot" &&
             echo "global|$totals" >> "$tmp/.traffic_reset_pending" || return 1
+    fi
+    if [[ "$mode" = user* && ! -e "$dir/global_user_snapshot" ]]; then
+        if [ -s "$dir/user_traffic_snapshot" ]; then
+            cat "$dir/user_traffic_snapshot" > "$tmp/global_user_snapshot" || return 1
+        elif [ -s "$dir/global_traffic_snapshot" ]; then
+            local prior_in=0 prior_out=0 delta_in delta_out curr_in curr_out sample saved_in=0 saved_out=0
+            IFS='|' read -r prior_in prior_out < "$dir/global_traffic_snapshot" || return 1
+            if [ -s "$dir/cumulative_traffic" ]; then IFS='|' read -r saved_in saved_out < "$dir/cumulative_traffic" || return 1; fi
+            [[ "$saved_in" =~ ^[0-9]+$ && "$saved_out" =~ ^[0-9]+$ ]] || return 1
+            sample=$(_global_sample "$metrics" "$prior_in" "$prior_out") || return 1
+            read -r curr_in curr_out delta_in delta_out <<< "$sample"
+            sed '1d' <<< "$sample" > "$tmp/global_user_snapshot" || return 1
+            files+=(cumulative_traffic global_traffic_snapshot)
+            for f in cumulative_traffic global_traffic_snapshot; do
+                [ ! -f "$dir/$f" ] || cp -p "$dir/$f" "$tmp/$f.old" || return 1
+            done
+            echo "$((saved_in + delta_in))|$((saved_out + delta_out))" > "$tmp/cumulative_traffic" || return 1
+            echo "$curr_in|$curr_out" > "$tmp/global_traffic_snapshot" || return 1
+            echo flush > "$tmp/.traffic_reset_pending" || return 1
+        fi
     fi
     if [ "$mode" != global ]; then
         row=$(awk -v mode="$mode" -v target="$label" '
@@ -3825,7 +3931,12 @@ _move_account_state() {
     for file in "${account_files[@]}"; do
         [ -f "$file" ] || continue
         tmp=$(_mktemp "${file%/*}") || return 1
-        if ! awk -F'|' -v map="$changes" '
+        local discard=0
+        case "${file##*/}" in
+            user_traffic_snapshot|global_user_snapshot|instance_counters)
+                if ${traffic_prepared:-false}; then discard=1; fi ;;
+        esac
+        if ! awk -F'|' -v map="$changes" -v discard="$discard" '
             BEGIN {
                 OFS="|"; n=split(map,rows,"\n")
                 for (i=1;i<=n;i++) {
@@ -3838,7 +3949,7 @@ _move_account_state() {
             {
                 key=":" $1
                 if (key in rename) {
-                    if (!length(rename[key])) next
+                    if (discard || !length(rename[key])) next
                     $1=rename[key]
                 } else if (key in target) next
                 print
@@ -3904,32 +4015,51 @@ _secret_change_locked() {
     shift
     # Keep the same lock order as restore. A daemon flush must never see
     # the new label with the old counters, even during a failed reload.
-    local -a account_files=()
+    local -a account_files=() files=("$SECRETS_FILE" "$IP_RATES_FILE")
+    local identity_edit=false traffic_prepared=false state
     case "$action" in
-        _secret_rename*_locked|_secret_remove*_locked|_secret_purge_disabled_locked|_secret_archive_locked|_secret_unarchive_locked|_monthly_reset_locked)
+        _secret_rename*_locked|_secret_remove*_locked|_secret_purge_disabled_locked|_secret_archive_locked|_secret_unarchive_locked)
+            identity_edit=true ;;
+    esac
+    case "$action" in
+        _secret_rename*_locked|_secret_remove*_locked|_secret_purge_disabled_locked|_secret_archive_locked|_secret_unarchive_locked|_monthly_reset_locked|_manual_reset_locked|_voucher_redeem_locked|_secret_reenable_locked)
             if [ "${_traffic_lock_held:-}" != true ]; then
                 _traffic_locked _secret_change_locked "$action" "$@"
                 return $?
             fi
-            account_files=("$_TAGS_FILE" "$_QUOTA_RESET_FILE" "$_QUOTA_RESET_LOG" "$_AUTO_ROTATE_LOG"
-                "$STATS_DIR/user_traffic" "$STATS_DIR/user_traffic_snapshot" "$STATS_DIR/.quota_alerts_sent"
-                "$STATS_DIR/global_user_snapshot" "$STATS_DIR/.quota_disabled")
+            account_files=("$STATS_DIR/user_traffic" "$STATS_DIR/user_traffic_snapshot"
+                "$STATS_DIR/global_user_snapshot" "$STATS_DIR/instance_counters"
+                "$STATS_DIR/.quota_alerts_sent" "$STATS_DIR/.quota_disabled")
+            if $identity_edit; then
+                account_files+=("$_TAGS_FILE" "$_QUOTA_RESET_FILE" "$_QUOTA_RESET_LOG" "$_AUTO_ROTATE_LOG")
+                files+=("$INSTALL_DIR/secrets_archive.conf" "$INSTALL_DIR/secrets_archive_state.conf"
+                    "$INSTALL_DIR/pools.conf" "$VOUCHERS_FILE")
+            fi
+            files+=("${account_files[@]}" "$STATS_DIR/cumulative_traffic"
+                "$STATS_DIR/global_traffic_snapshot" "$STATS_DIR/.traffic_reset_pending")
             ;;
+    esac
+    case "$action" in
+        _monthly_reset_locked) files+=("$_QUOTA_RESET_LOG") ;;
+        _voucher_redeem_locked) files+=("$VOUCHERS_FILE") ;;
+        _provision_locked) files+=("$_QUOTA_RESET_FILE" "$_QUOTA_RESET_LOG") ;;
+        _secret_toggle_locked|_secret_rotate_locked|_secret_disable_expired_locked|_secret_extend_locked|_secret_bulk_extend_locked)
+            files+=("$STATS_DIR/.quota_disabled") ;;
     esac
     load_secrets || return 1
     snapshot=$(mktemp -d "$INSTALL_DIR/.secrets.XXXXXX") || return 1
-    local -a files=("$SECRETS_FILE" "$IP_RATES_FILE" "$INSTALL_DIR/secrets_archive.conf")
-    if [ "${#account_files[@]}" -gt 0 ]; then
-        files+=("${account_files[@]}" "$STATS_DIR/.traffic_reset_pending")
-        files+=("$INSTALL_DIR/pools.conf" "$VOUCHERS_FILE" "$INSTALL_DIR/secrets_archive_state.conf")
-    fi
-    case "$action" in
-        _voucher_redeem_locked) files+=("$VOUCHERS_FILE") ;;
-        _provision_locked) files+=("$_QUOTA_RESET_FILE" "$_QUOTA_RESET_LOG") ;;
-        _secret_toggle_locked|_secret_reenable_locked) files+=("$STATS_DIR/.quota_disabled") ;;
-    esac
     _snapshot_files "$snapshot" "${files[@]}" || { rm -rf "$snapshot"; return 1; }
-    "$action" "$@" || rc=$?
+    if $identity_edit; then
+        # Sample the old database against the old engine exactly once.
+        if command -v docker >/dev/null 2>&1; then
+            state=$(_managed_state "$CONTAINER_NAME") || rc=1
+            if [ "$state" = running ]; then
+                flush_traffic_to_disk || { log_error "无法保存账户变更前的流量，已取消变更"; rc=1; }
+                traffic_prepared=true
+            fi
+        fi
+    fi
+    if [ "$rc" = 0 ]; then "$action" "$@" || rc=$?; fi
     if [ "$rc" != 0 ]; then
         _restore_files "$snapshot" "${files[@]}" || return 1
         load_secrets || return 1
@@ -4026,7 +4156,10 @@ _secret_bulk_extend_locked() {
         [ -z "$new_date" ] && continue
 
         SECRETS_EXPIRES[$i]="$new_date"
-        if $was_expired; then SECRETS_ENABLED[$i]="true"; fi
+        if $was_expired && [ "$(_suspension_reason "${SECRETS_LABELS[$i]}" "${SECRETS_CREATED[$i]}")" = expiry ]; then
+            _set_quota_suspension "${SECRETS_LABELS[$i]}" clear || return 1
+            SECRETS_ENABLED[$i]=true
+        fi
         extended=$((extended + 1))
         log_info "${SECRETS_LABELS[$i]} → ${new_date%%T*}"
     done
@@ -4147,7 +4280,7 @@ show_connections() {
         return 1
     fi
 
-    _load_all_cumulative_user_stats 2>/dev/null
+    _load_all_cumulative_user_stats "$m" 2>/dev/null
 
     local parsed
     parsed=$(echo "$m" | awk '
@@ -4222,6 +4355,7 @@ _secret_disable_expired_locked() {
         [ "$exp_epoch" -le 0 ] && continue
 
         if [ "$exp_epoch" -le "$now_epoch" ]; then
+            _set_quota_suspension "${SECRETS_LABELS[$i]}" expiry "${SECRETS_CREATED[$i]}" || return 1
             SECRETS_ENABLED[$i]="false"
             disabled=$((disabled + 1))
             _disabled_list+="${_disabled_list:+\n}  • *$(escape_md "${SECRETS_LABELS[$i]}")* (到期日 ${exp%%T*})"
@@ -4278,7 +4412,10 @@ _secret_extend_locked() {
 
     SECRETS_EXPIRES[$idx]="$new_date"
     # Re-enable if it was disabled due to expiry
-    if $was_expired; then SECRETS_ENABLED[$idx]="true"; fi
+    if $was_expired && [ "$(_suspension_reason "$label" "${SECRETS_CREATED[$idx]}")" = expiry ]; then
+        _set_quota_suspension "$label" clear || return 1
+        SECRETS_ENABLED[$idx]=true
+    fi
     save_secrets || return 1
     reload_proxy_config || return 1
     log_success "密钥 '${label}' 已延长 ${days} 天 → ${new_date%%T*}"
@@ -4307,7 +4444,7 @@ secret_stats() {
         ')
     fi
 
-    _load_all_cumulative_user_stats 2>/dev/null || true
+    _load_all_cumulative_user_stats "$m" 2>/dev/null || true
     draw_header "用户统计"
     echo ""
     printf "  ${BOLD}%-14s %5s %6s %10s %10s %6s %8s %10s${NC}\n" "LABEL" "CONNS" "IPs" "DOWN" "UP" "QUOTA" "USED" "EXPIRES"
@@ -5148,6 +5285,7 @@ _restore_directories() {
             echo '0|0' > "$snapshot/new/$base/global_traffic_snapshot" || return 1
             : > "$snapshot/new/$base/user_traffic_snapshot" || return 1
             : > "$snapshot/new/$base/global_user_snapshot" || return 1
+            rm -f "$snapshot/new/$base/instance_counters" || return 1
             echo flush > "$snapshot/new/$base/.traffic_reset_pending" || return 1
             : > "$snapshot/new/$base/.restore_pending" || return 1
             restoring_traffic=true
@@ -5222,6 +5360,16 @@ _validate_restore_policy() (
 _restore_manager_config() {
     _validate_restore_policy "$1" || return 1
     local dir
+    # A complete machine archive without stats represents an empty ledger.
+    # Materialize it in the private extraction directory so restore still
+    # takes the traffic lock, replaces old data and requires a verified restart.
+    if [ -f "$1/SHA256SUMS" ] && [ -s "$1/secrets.conf" ]; then
+        for dir in "${@:2}"; do
+            if [ "$dir" = "$STATS_DIR" ] && [ ! -e "$1/${dir##*/}" ]; then
+                mkdir -m 700 "$1/${dir##*/}" || return 1
+            fi
+        done
+    fi
     for dir in "${@:2}"; do
         if [ "$dir" = "$STATS_DIR" ] && [ -d "$1/${dir##*/}" ]; then
             _traffic_locked _restore_manager_locked "$@"
@@ -5263,7 +5411,9 @@ _apply_manager_config() {
         if [ ! -f "$src/$base" ]; then
             if [ -f "$src/.complete" ] || [ -f "$src/SHA256SUMS" ]; then
                 case "$base" in
-                    templates.conf|tunings.conf|secrets_quota_reset.conf) rm -f "$f" || return 1 ;;
+                    templates.conf|tunings.conf|secrets_quota_reset.conf) rm -f -- "$f" || return 1 ;;
+                    secrets_tags.conf|secrets_archive.conf|secrets_archive_state.conf|pools.conf|vouchers.conf|connection.log)
+                        if [ -s "$src/secrets.conf" ]; then rm -f -- "$f" || return 1; fi ;;
                 esac
             fi
             continue
@@ -5919,9 +6069,16 @@ _set_quota_reset_day_locked() {
 }
 
 # Track the reason for a suspension independently of notification deduplication.
+_suspension_reason() {
+    local file="$STATS_DIR/.quota_disabled"
+    if grep -Fqx "$1|$2" "$file" 2>/dev/null; then echo quota
+    elif grep -Fqx "$1|$2|expiry" "$file" 2>/dev/null; then echo expiry
+    fi
+}
+
 _set_quota_suspension() {
     local label="$1" reason="$2" file="$STATS_DIR/.quota_disabled" tmp
-    [ -f "$file" ] || [ "$reason" = quota ] || return 0
+    [ -f "$file" ] || [[ "$reason" = quota || "$reason" = expiry ]] || return 0
     mkdir -p "$STATS_DIR" || return 1
     tmp=$(_mktemp "$STATS_DIR") || return 1
     if [ -f "$file" ]; then
@@ -5929,6 +6086,8 @@ _set_quota_suspension() {
     fi
     if [ "$reason" = quota ]; then
         printf '%s|%s\n' "$label" "$3" >> "$tmp" || { rm -f "$tmp"; return 1; }
+    elif [ "$reason" = expiry ]; then
+        printf '%s|%s|expiry\n' "$label" "$3" >> "$tmp" || { rm -f "$tmp"; return 1; }
     fi
     mv "$tmp" "$file" || { rm -f "$tmp"; return 1; }
 }
@@ -6869,7 +7028,7 @@ apply_firewall_rules() {
             done
         fi
     fi
-    apply_qos_rules
+    apply_qos_rules || log_warn "全局单 IP 限速应用失败"
     apply_port_pool_rules
     apply_port_hop_rules
     [ "${ANTI_DPI_SHIELD_ENABLED:-false}" = "true" ] && run_anti_dpi_shield on >/dev/null 2>&1 || true
@@ -7420,28 +7579,45 @@ check_in_happy_hours() {
 }
 
 apply_qos_rules() {
-    [ -z "${PROXY_PORT:-}" ] && return 0
-    if command -v iptables >/dev/null 2>&1; then
-        # Robustly delete any existing mtproxy_qos rules cleanly via line numbers
-        while iptables -S INPUT 2>/dev/null | grep -c "mtproxy_qos_in" >/dev/null; do
-            local num
-            num=$(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '/mtproxy_qos_in/{print $1; exit}')
-            [ -n "$num" ] && iptables -D INPUT "$num" 2>/dev/null || break
-        done
-        while iptables -S FORWARD 2>/dev/null | grep -c "mtproxy_qos_out" >/dev/null; do
-            local num
-            num=$(iptables -L FORWARD --line-numbers -n 2>/dev/null | awk '/mtproxy_qos_out/{print $1; exit}')
-            [ -n "$num" ] && iptables -D FORWARD "$num" 2>/dev/null || break
-        done
-        # Fallback exact match cleans
-        while iptables -D INPUT -p tcp --dport "${PROXY_PORT}" -m hashlimit --hashlimit-name mtproxy_qos_in --hashlimit-mode srcip --hashlimit-above "${QOS_LIMIT_MBPS:-0}mb/s" -j DROP 2>/dev/null; do :; done
-        while iptables -D FORWARD -p tcp --sport "${PROXY_PORT}" -m hashlimit --hashlimit-name mtproxy_qos_out --hashlimit-mode dstip --hashlimit-above "${QOS_LIMIT_MBPS:-0}mb/s" -j DROP 2>/dev/null; do :; done
+    local chain rules row bytes rate="${QOS_LIMIT_MBPS:-0}"
+    local -a args
+    [[ "$rate" =~ ^(0|[1-9][0-9]{0,3}|10000)$ ]] || return 1
+    if ! command -v iptables >/dev/null 2>&1; then
+        [ "$rate" = 0 ] && [ "${previous_qos:-0}" = 0 ] && return 0
+        log_error "未找到 iptables，无法应用全局单 IP 限速"
+        return 1
     fi
+    # Remove only our named rules. Delete by full specification, never by
+    # position, which can change independently while the rules are being read.
+    for chain in INPUT OUTPUT FORWARD; do
+        rules=$(iptables -S "$chain") || return 1
+        while IFS= read -r row; do
+            [[ "$row" == "-A $chain "* && "$row" =~ --hashlimit-name[[:space:]]+mtproxy_qos_(in|out)([[:space:]]|$) ]] || continue
+            read -ra args <<< "$row"
+            iptables -D "${args[@]:1}" || return 1
+        done <<< "$rules"
+    done
+    [ "$rate" != 0 ] || return 0
+    bytes=$((rate * 125000))
+    for chain in INPUT FORWARD; do
+        iptables -I "$chain" -p tcp --dport "$PROXY_PORT" -m hashlimit --hashlimit-name mtproxy_qos_in \
+            --hashlimit-mode srcip --hashlimit-above "${bytes}b/s" -j DROP || return 1
+    done
+    for chain in OUTPUT FORWARD; do
+        iptables -I "$chain" -p tcp --sport "$PROXY_PORT" -m hashlimit --hashlimit-name mtproxy_qos_out \
+            --hashlimit-mode dstip --hashlimit-above "${bytes}b/s" -j DROP || return 1
+    done
+}
 
-    if [ "${QOS_LIMIT_MBPS:-0}" -gt 0 ] && command -v iptables >/dev/null 2>&1; then
-        local kbps=$(( QOS_LIMIT_MBPS * 1000 ))
-        iptables -I INPUT -p tcp --dport "${PROXY_PORT}" -m hashlimit --hashlimit-name mtproxy_qos_in --hashlimit-mode srcip --hashlimit-above "${kbps}kb/s" -j DROP 2>/dev/null || true
-        iptables -I FORWARD -p tcp --sport "${PROXY_PORT}" -m hashlimit --hashlimit-name mtproxy_qos_out --hashlimit-mode dstip --hashlimit-above "${kbps}kb/s" -j DROP 2>/dev/null || true
+_change_global_qos() {
+    load_settings || return 1
+    local previous_qos="${QOS_LIMIT_MBPS:-0}"
+    QOS_LIMIT_MBPS="$1"
+    if ! apply_qos_rules || ! save_settings; then
+        QOS_LIMIT_MBPS="$previous_qos"
+        apply_qos_rules || log_warn "旧规则未能恢复，请检查全局 QoS"
+        log_error "全局单 IP 限速更新失败"
+        return 1
     fi
 }
 
@@ -7452,19 +7628,13 @@ run_qos() {
             check_root
             local mbps="$2"
             [ -z "$mbps" ] && { log_error "用法： mtproxymax qos set <mbps>"; return 1; }
-            [[ "$mbps" =~ ^[0-9]+$ ]] && [ "$mbps" -ge 1 ] && [ "$mbps" -le 10000 ] || { log_error "限速值无效（1–10000 Mbps）"; return 1; }
-            load_settings
-            QOS_LIMIT_MBPS="$mbps"
-            save_settings
-            apply_qos_rules
+            [[ "$mbps" =~ ^([1-9][0-9]{0,3}|10000)$ ]] || { log_error "限速值无效（1–10000 Mbps）"; return 1; }
+            ipqos_locked _change_global_qos "$mbps" || return 1
             log_success "单 IP QoS 限速已设为 ${mbps} Mbps。"
             ;;
         off|clear|disable)
             check_root
-            load_settings
-            QOS_LIMIT_MBPS="0"
-            save_settings
-            apply_qos_rules
+            ipqos_locked _change_global_qos 0 || return 1
             log_success "单 IP QoS 限速已禁用。"
             ;;
         status|"")
@@ -8235,7 +8405,7 @@ run_traffic_reset_global() {
         [[ "${confirm,,}" =~ ^y ]] || { log_error "已取消。"; return 0; }
     fi
     
-    _traffic_locked _reset_traffic_locked global || return 1
+    ipqos_locked _secret_change_locked _manual_reset_locked global || return 1
     audit_log "Global traffic reset to 0"
     log_success "全局流量已成功重置！"
 }
@@ -8254,8 +8424,7 @@ run_traffic_reset_all() {
         [[ "${confirm,,}" =~ ^y ]] || { log_error "已取消。"; return 0; }
     fi
 
-    _traffic_locked _reset_traffic_locked both || return 1
-    _apply_traffic_reset || return 1
+    ipqos_locked _secret_change_locked _manual_reset_locked both || return 1
 
     audit_log "All global and per-user traffic counters reset to 0"
     log_success "服务器和所有用户的流量计数器均已清零。"
@@ -8970,6 +9139,16 @@ run_eco_mode() {
     esac
 }
 
+_clear_netem() {
+    [ -f "$INSTALL_DIR/.mtpm-netem" ] || return 0
+    local rules
+    rules=$(tc qdisc show dev lo) || return 1
+    if [[ "$rules" == *"qdisc netem 4d51: root"* ]]; then
+        tc qdisc del dev lo root handle 4d51: || return 1
+    fi
+    rm -f "$INSTALL_DIR/.mtpm-netem"
+}
+
 run_chaos_test() {
     local action="${1:-status}"
     case "${action,,}" in
@@ -8983,32 +9162,21 @@ run_chaos_test() {
             echo -e "  ${BOLD}测试能力：${NC}在本地回环接口模拟 5%% 丢包或增加 100 毫秒抖动"
             echo -e "\n  ${DIM}用法： mtproxymax chaos-test [drop|latency|restore|status]${NC}\n"
             ;;
-        drop|loss)
+        drop|loss|latency|jitter|restore|clean|off)
             check_root
-            if command -v tc >/dev/null 2>&1; then
-                tc qdisc del dev lo root 2>/dev/null || true
-                tc qdisc add dev lo root netem loss 5% >/dev/null 2>&1 || true
-                log_success "已在回环接口注入 5% 的模拟丢包。"
-            else
-                log_info "正在模拟 5% 丢包韧性测试（容器内无法使用内核 tc netem）。"
+            _clear_netem || return 1
+            local -a params
+            case "${action,,}" in
+                drop|loss) params=(loss 5%) ;;
+                latency|jitter) params=(delay 100ms 20ms) ;;
+                *) log_success "已清除本项目的回环测试规则"; return 0 ;;
+            esac
+            tc qdisc add dev lo root handle 4d51: netem "${params[@]}" || return 1
+            if ! touch "$INSTALL_DIR/.mtpm-netem"; then
+                tc qdisc del dev lo root handle 4d51:
+                return 1
             fi
-            ;;
-        latency|jitter)
-            check_root
-            if command -v tc >/dev/null 2>&1; then
-                tc qdisc del dev lo root root 2>/dev/null || true
-                tc qdisc add dev lo root netem delay 100ms 20ms >/dev/null 2>&1 || true
-                log_success "已在回环接口注入 100 毫秒模拟延迟与抖动。"
-            else
-                log_info "正在模拟增加 100 毫秒延迟的韧性测试（容器内无法使用内核 tc netem）。"
-            fi
-            ;;
-        restore|clean|off)
-            check_root
-            if command -v tc >/dev/null 2>&1; then
-                tc qdisc del dev lo root 2>/dev/null || true
-            fi
-            log_success "网络接口已恢复正常，所有混沌故障均已移除！"
+            log_success "已应用回环测试规则 ${params[*]}"
             ;;
         *)
             log_error "用法： mtproxymax chaos-test [drop|latency|restore|status]"
@@ -11017,15 +11185,16 @@ stop_proxy_container() {
 _stop_proxy_locked() {
     local state
     state=$(_managed_state "$CONTAINER_NAME") || return 1
+    if [ "$state" = running ] || [ -s "$INSTANCES_FILE" ]; then
+        flush_traffic_to_disk || log_warn "停止代理前未能保存流量计数"
+    fi
     _stop_all_instances || return 1
     if [ "$state" = running ]; then
-        # Flush traffic counters to disk before stopping
-        flush_traffic_to_disk || log_warn "停止代理前未能保存流量计数"
         # Prevent Docker from auto-restarting the container
         docker update --restart=no "$CONTAINER_NAME" &>/dev/null || true
         if docker stop --timeout 10 "$CONTAINER_NAME" >/dev/null && _confirm_stopped "$CONTAINER_NAME"; then
             traffic_tracking_teardown
-            speed_limit_clear 2>/dev/null || true
+            speed_limit_clear || log_warn "未能清除本项目的 HTB 规则"
             # Signal intentional stop — prevents bot auto-recovery from restarting
             echo "$(date +%s)" > /tmp/.mtproxymax_stopped 2>/dev/null || true
             log_success "代理已停止"
@@ -11100,13 +11269,13 @@ start_proxy_container() {
 
     run_proxy_container || return 1
     apply_firewall_rules 2>/dev/null || true
-    speed_limit_apply 2>/dev/null || true
+    speed_limit_apply || log_warn "HTB 规则未应用，请检查网卡队列和 tc"
 }
 
 restart_proxy_container() {
     run_proxy_container || return $?
     apply_firewall_rules 2>/dev/null || true
-    speed_limit_apply 2>/dev/null || true
+    speed_limit_apply || log_warn "HTB 规则未应用，请检查网卡队列和 tc"
 }
 
 # Does the engine container actually see the config file we just wrote?
@@ -11173,7 +11342,7 @@ _reload_proxy_locked() {
         return 1
     fi
     if ! ipqos_required; then
-        speed_limit_apply 2>/dev/null || true
+        speed_limit_apply || log_warn "HTB 规则未应用，请检查网卡队列和 tc"
         if $running; then log_info "配置已热重载，无需重启"; fi
     fi
     return 0
@@ -12086,8 +12255,22 @@ _voucher_redeem_locked() {
         return 1
     fi
     chmod 600 "$VOUCHERS_FILE" 2>/dev/null || true
-    if grep -q "^${label}|" "$SECRETS_FILE" 2>/dev/null; then
-        _secret_set_limits_locked "$label" "${conns:-15}" "${ips:-5}" "${quota:-0}" "$exp_iso" >/dev/null || return 1
+    local idx reason
+    idx=$(_get_secret_idx "$label")
+    if [ "$idx" != -1 ]; then
+        if [ "${SECRETS_ENABLED[$idx]}" != true ]; then
+            reason=$(_suspension_reason "$label" "${SECRETS_CREATED[$idx]}")
+            [[ "$reason" = quota || "$reason" = expiry ]] ||
+                { log_error "账户已停用，请联系管理员，兑换码尚未核销"; return 1; }
+            _set_quota_suspension "$label" clear || return 1
+            SECRETS_ENABLED[$idx]=true
+        fi
+        # A new voucher starts a fresh allowance. Owner retries returned above.
+        if [ -s "$STATS_DIR/user_traffic" ] || [ -s "$STATS_DIR/user_traffic_snapshot" ] || is_proxy_running; then
+            secret_reset_traffic "$label" no_reload || return 1
+        fi
+        _secret_set_limits_locked "$label" "${conns:-15}" "${ips:-5}" "${quota:-0}" "$exp_iso" true >/dev/null || return 1
+        _apply_traffic_reset || return 1
     else
         _provision_locked "$label" "${conns:-15}" "${ips:-5}" "${quota:-0}" "$exp_iso" "Voucher ${target}" silent >/dev/null || return 1
     fi
@@ -12226,93 +12409,131 @@ load_speed_limits() {
     done < "$SPEED_LIMITS_FILE"
 }
 
-save_speed_limits() {
-    local i
-    local tmp; tmp=$(_mktemp) || return 1
+save_speed_limits() (
+    local i tmp
+    tmp=$(_mktemp "$INSTALL_DIR") || return 1
+    trap 'rm -f "$tmp"' EXIT
     for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
-        echo "${SPEED_LIMIT_TARGETS[$i]}|${SPEED_LIMIT_TYPES[$i]}|${SPEED_LIMIT_DOWN[$i]}|${SPEED_LIMIT_UP[$i]}|${SPEED_LIMIT_ENABLED[$i]}" >> "$tmp"
+        printf '%s|%s|%s|%s|%s\n' "${SPEED_LIMIT_TARGETS[$i]}" "${SPEED_LIMIT_TYPES[$i]}" \
+            "${SPEED_LIMIT_DOWN[$i]}" "${SPEED_LIMIT_UP[$i]}" "${SPEED_LIMIT_ENABLED[$i]}" >> "$tmp" || return 1
     done
-    cp "$tmp" "$SPEED_LIMITS_FILE" && chmod 600 "$SPEED_LIMITS_FILE"
-    rm -f "$tmp"
+    mv "$tmp" "$SPEED_LIMITS_FILE"
+)
+
+# Only remove a root we installed, on the recorded interface, with our
+# reserved handle. Never guess ownership of legacy or external qdiscs.
+speed_limit_clear() { ipqos_locked _htb_clear; }
+_htb_clear() {
+    local owner="$INSTALL_DIR/.mtpm-htb" iface ingress qdiscs
+    [ -f "$owner" ] || return 0
+    read -r iface ingress < "$owner" || return 1
+    [[ "$iface" =~ ^[A-Za-z0-9_.:-]+$ ]] || return 1
+    qdiscs=$(tc qdisc show dev "$iface") || return 1
+    if [[ "$qdiscs" != *"qdisc htb 4d50: root"* ]]; then
+        log_warn "网卡队列已改变，保留现有规则"
+        rm -f "$owner"
+        return
+    fi
+    if [[ "$ingress" = yes && "$qdiscs" == *"qdisc ingress ffff:"* ]]; then
+        tc qdisc del dev "$iface" ingress || return 1
+    fi
+    tc qdisc del dev "$iface" root handle 4d50: || return 1
+    rm -f "$owner"
 }
 
-speed_limit_clear() {
-    local iface
-    iface=$(ip route show default 2>/dev/null | awk '/default/ {print $5}' | head -1 || true)
-    [ -z "$iface" ] && iface="eth0"
-    if command -v tc &>/dev/null; then
-        tc qdisc del dev "$iface" root 2>/dev/null || true
+_install_htb() {
+    local iface="$1" owner="$INSTALL_DIR/.mtpm-htb" i down up target class=100 parent=4d50: limit="" cap
+    local -a match
+    # add (never replace) refuses an existing custom qdisc.
+    tc qdisc add dev "$iface" root handle 4d50: htb default 10 || return 1
+    if ! printf '%s no\n' "$iface" > "$owner"; then
+        tc qdisc del dev "$iface" root handle 4d50:
+        return 1
     fi
-    # Also clean iptables marks if any
-    if command -v iptables &>/dev/null; then
-        iptables -t mangle -D PREROUTING -j MTPROXYMAX_QOS 2>/dev/null || true
-        iptables -t mangle -D POSTROUTING -j MTPROXYMAX_QOS 2>/dev/null || true
-        iptables -t mangle -F MTPROXYMAX_QOS 2>/dev/null || true
-        iptables -t mangle -X MTPROXYMAX_QOS 2>/dev/null || true
+    tc qdisc add dev "$iface" handle ffff: ingress || return 1
+    if ! printf '%s yes\n' "$iface" > "$owner"; then
+        tc qdisc del dev "$iface" ingress
+        tc qdisc del dev "$iface" root handle 4d50:
+        return 1
     fi
-}
-
-speed_limit_apply() {
-    local i
-    speed_limit_clear
-    load_speed_limits
-    [ "${#SPEED_LIMIT_TARGETS[@]}" -eq 0 ] && return 0
-
-    local iface
-    iface=$(ip route show default 2>/dev/null | awk '/default/ {print $5}' | head -1 || true)
-    [ -z "$iface" ] && iface="eth0"
-
-    if ! command -v tc &>/dev/null; then
-        log_warn "尚未安装 Linux 'tc'（流量控制）；正在尝试安装，否则将跳过 QoS..."
-        if command -v apt-get &>/dev/null; then apt-get update -qq && apt-get install -y -qq iproute2 2>/dev/null || true; fi
-    fi
-    if ! command -v tc &>/dev/null; then return 0; fi
-
-    # Create HTB root qdisc with handle 1:
-    tc qdisc add dev "$iface" root handle 1: htb default 10 2>/dev/null || return 0
-    tc class add dev "$iface" parent 1: classid 1:10 htb rate 1000mbit 2>/dev/null || true
-
-    # Prepare iptables mangle chain for marking
-    if command -v iptables &>/dev/null; then
-        iptables -t mangle -N MTPROXYMAX_QOS 2>/dev/null || true
-        iptables -t mangle -C PREROUTING -j MTPROXYMAX_QOS 2>/dev/null || iptables -t mangle -I PREROUTING -j MTPROXYMAX_QOS 2>/dev/null || true
-        iptables -t mangle -C POSTROUTING -j MTPROXYMAX_QOS 2>/dev/null || iptables -t mangle -I POSTROUTING -j MTPROXYMAX_QOS 2>/dev/null || true
-    fi
-
-    local class_idx=100
+    # Aggregate downloads share a parent. Uploads are policed on ingress,
+    # where the destination port is still the public listener.
     for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
-        [ "${SPEED_LIMIT_ENABLED[$i]}" = "true" ] || continue
-        local target="${SPEED_LIMIT_TARGETS[$i]}" type="${SPEED_LIMIT_TYPES[$i]}" down="${SPEED_LIMIT_DOWN[$i]}" up="${SPEED_LIMIT_UP[$i]}"
-        class_idx=$((class_idx + 1))
-
-        if [ "$type" = "global" ]; then
-            tc class add dev "$iface" parent 1: classid "1:${class_idx}" htb rate "${down}kbit" ceil "${down}kbit" 2>/dev/null || true
-            tc filter add dev "$iface" protocol ip parent 1:0 prio 1 u32 match ip dst 0.0.0.0/0 flowid "1:${class_idx}" 2>/dev/null || true
-        elif [ "$type" = "port" ]; then
-            # Egress (Download sent to clients from proxy port)
-            tc class add dev "$iface" parent 1: classid "1:${class_idx}" htb rate "${down}kbit" ceil "${down}kbit" 2>/dev/null || true
-            if command -v iptables &>/dev/null; then
-                iptables -t mangle -A MTPROXYMAX_QOS -p tcp --sport "$target" -j MARK --set-mark "$class_idx" 2>/dev/null || true
-            fi
-            tc filter add dev "$iface" protocol ip parent 1:0 prio 2 handle "$class_idx" fw flowid "1:${class_idx}" 2>/dev/null || true
-
-            # Ingress/Upload (Traffic sent from clients to proxy port)
-            local class_idx_up=$((class_idx + 10000))
-            tc class add dev "$iface" parent 1: classid "1:${class_idx_up}" htb rate "${up}kbit" ceil "${up}kbit" 2>/dev/null || true
-            if command -v iptables &>/dev/null; then
-                iptables -t mangle -A MTPROXYMAX_QOS -p tcp --dport "$target" -j MARK --set-mark "$class_idx_up" 2>/dev/null || true
-            fi
-            tc filter add dev "$iface" protocol ip parent 1:0 prio 2 handle "$class_idx_up" fw flowid "1:${class_idx_up}" 2>/dev/null || true
-        fi
+        [ "${SPEED_LIMIT_ENABLED[$i]}" = true ] && [ "${SPEED_LIMIT_TYPES[$i]}" = global ] || continue
+        limit=${SPEED_LIMIT_DOWN[$i]}
+        up=${SPEED_LIMIT_UP[$i]}
+        tc class add dev "$iface" parent 4d50: classid 4d50:1 htb rate "${limit}kbit" || return 1
+        parent=4d50:1
+        tc class add dev "$iface" parent "$parent" classid 4d50:10 htb rate 1kbit ceil "${limit}kbit" || return 1
+        tc filter add dev "$iface" parent ffff: protocol all pref 1 matchall action police \
+            rate "${up}kbit" burst "$((up * 125 / 10 + 65536))" conform-exceed drop/continue || return 1
+    done
+    for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
+        [ "${SPEED_LIMIT_ENABLED[$i]}" = true ] && [ "${SPEED_LIMIT_TYPES[$i]}" = port ] || continue
+        target=${SPEED_LIMIT_TARGETS[$i]}
+        down=${SPEED_LIMIT_DOWN[$i]}
+        up=${SPEED_LIMIT_UP[$i]}
+        class=$((class + 1))
+        cap="$down"
+        if [ -n "$limit" ] && (( cap > limit )); then cap="$limit"; fi
+        tc class add dev "$iface" parent "$parent" classid "4d50:$class" htb rate 1kbit ceil "${cap}kbit" || return 1
+        local proto pref=$((class * 2))
+        for proto in ip ipv6; do
+            # A priority can only be shared by classifiers of one protocol.
+            pref=$((pref + 1))
+            match=(dev "$iface" protocol "$proto" pref "$pref")
+            tc filter add "${match[@]}" parent 4d50: flower ip_proto tcp src_port "$target" classid "4d50:$class" || return 1
+            tc filter add "${match[@]}" parent ffff: flower ip_proto tcp dst_port "$target" action police \
+                rate "${up}kbit" burst "$((up * 125 / 10 + 65536))" conform-exceed drop/ok || return 1
+        done
     done
 }
 
-speed_limit_set() {
+speed_limit_apply() { ipqos_locked _htb_apply; }
+_htb_apply() {
+    local i iface enabled=false
+    load_speed_limits || return 1
+    for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
+        [ "${SPEED_LIMIT_ENABLED[$i]}" = true ] || continue
+        enabled=true
+        [[ "${SPEED_LIMIT_DOWN[$i]}" =~ ^[1-9][0-9]{0,8}$ && "${SPEED_LIMIT_UP[$i]}" =~ ^[1-9][0-9]{0,8}$ ]] || return 1
+        case "${SPEED_LIMIT_TYPES[$i]}" in
+            global) [ "${SPEED_LIMIT_TARGETS[$i]}" = global ] || return 1 ;;
+            port) [[ "${SPEED_LIMIT_TARGETS[$i]}" =~ ^[1-9][0-9]{0,4}$ && "${SPEED_LIMIT_TARGETS[$i]}" -le 65535 ]] || return 1 ;;
+            *) return 1 ;;
+        esac
+    done
+    if ! $enabled; then _htb_clear; return; fi
+    command -v tc >/dev/null || { log_error "请先安装 iproute2"; return 1; }
+    iface=$(ip route show default | awk '!n && $1=="default" {for(i=1;i<NF;i++) if($i=="dev"){print $(i+1);n++;break}}') || return 1
+    [[ "$iface" =~ ^[A-Za-z0-9_.:-]+$ ]] || { log_error "无法确定默认网卡"; return 1; }
+    _htb_clear || return 1
+    if ! _install_htb "$iface"; then
+        _htb_clear || log_warn "部分 HTB 规则未清理"
+        log_error "无法应用 HTB，请检查已有队列、权限和内核支持"
+        return 1
+    fi
+}
+
+_commit_speed_limits() {
+    local snapshot
+    snapshot=$(mktemp -d "$INSTALL_DIR/.mtpm-htb.XXXXXX") || return 1
+    _snapshot_files "$snapshot" "$SPEED_LIMITS_FILE" || { rm -rf "$snapshot"; return 1; }
+    if ! save_speed_limits || ! speed_limit_apply; then
+        _restore_files "$snapshot" "$SPEED_LIMITS_FILE" || { log_error "已保留备份 $snapshot"; return 1; }
+        speed_limit_apply || log_warn "旧限速规则未能恢复"
+        rm -rf "$snapshot"
+        return 1
+    fi
+    rm -rf "$snapshot"
+}
+
+speed_limit_set() { ipqos_locked _speed_limit_set_locked "$@"; }
+_speed_limit_set_locked() {
     local i
     local target="$1" down="$2" up="${3:-$2}"
     [ -z "$target" ] || [ -z "$down" ] && { log_error "用法： mtproxymax speed-limit set <global|port_number> <down_kbps> [up_kbps]"; return 1; }
-    [[ "$down" =~ ^[0-9]+$ ]] || { log_error "下载速率必须是数字（kbps）"; return 1; }
-    [[ "$up" =~ ^[0-9]+$ ]] || { log_error "上传速率必须是数字（kbps）"; return 1; }
+    [[ "$down" =~ ^[1-9][0-9]{0,8}$ && "$up" =~ ^[1-9][0-9]{0,8}$ ]] || { log_error "限速值必须为正整数（kbps）"; return 1; }
     if [ "$target" != "global" ]; then
         if ! [[ "$target" =~ ^[0-9]+$ ]] || [ "$target" -lt 1 ] || [ "$target" -gt 65535 ] 2>/dev/null; then
             log_error "目标必须是 'global' 或有效端口号（1–65535）"
@@ -12341,12 +12562,12 @@ speed_limit_set() {
         SPEED_LIMIT_UP+=("$up")
         SPEED_LIMIT_ENABLED+=("true")
     fi
-    save_speed_limits
-    speed_limit_apply
+    _commit_speed_limits || return 1
     log_success "已为 ${target} 设置 QoS 限速：下载 ${down} kbps / 上传 ${up} kbps"
 }
 
-speed_limit_remove() {
+speed_limit_remove() { ipqos_locked _speed_limit_remove_locked "$@"; }
+_speed_limit_remove_locked() {
     local i
     local target="$1"
     [ -z "$target" ] && { log_error "用法： mtproxymax speed-limit remove <global|port_number>"; return 1; }
@@ -12369,8 +12590,7 @@ speed_limit_remove() {
     SPEED_LIMIT_DOWN=("${new_d[@]}")
     SPEED_LIMIT_UP=("${new_u[@]}")
     SPEED_LIMIT_ENABLED=("${new_e[@]}")
-    save_speed_limits
-    speed_limit_apply
+    _commit_speed_limits || return 1
     log_success "已移除 ${target} 的 QoS 限速"
 }
 
@@ -12408,7 +12628,9 @@ fleet_collect_slave_metrics() {
     cat <<FLEET_JSON > "${FLEET_DATA_DIR}/node-${hostname_clean}.json"
 {"hostname":"${hostname_clean}","ip":"${ip_clean}","active_conns":${active_users},"bytes_out":${bytes_total},"cpu_load":"${cpu_load}","timestamp":$(date +%s)}
 FLEET_JSON
-    chmod 600 "${FLEET_DATA_DIR}/node-${hostname_clean}.json" 2>/dev/null || true
+    chmod 600 "${FLEET_DATA_DIR}/node-${hostname_clean}.json" || return 1
+    if [ "${1:-}" = local ]; then cat "$FLEET_DATA_DIR/node-$hostname_clean.json"; return; fi
+    FLEET_LOCAL_FILE="$FLEET_DATA_DIR/node-$hostname_clean.json"
 
     # Pull metrics from configured replication slaves if any
     load_replication 2>/dev/null || true
@@ -12420,9 +12642,9 @@ FLEET_JSON
             _rport="${REPL_PORTS[$k]:-22}"
             _ruser="${REPLICATION_SSH_USER:-root}"
             _rlbl="${REPL_LABELS[$k]:-slave-$k}"
-            [ -z "$_rhost" ] && continue
+            [[ -n "$_rhost" && "$_rlbl" != */* ]] || continue
             local _remote_json
-            _remote_json=$(ssh -i "${REPLICATION_SSH_KEY_PATH}" -p "$_rport" -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new "${_ruser}@${_rhost}" "${INSTALL_DIR}/mtproxymax fleet collect >/dev/null 2>&1 && cat ${FLEET_DATA_DIR}/node-*.json 2>/dev/null | head -1" 2>/dev/null || true)
+            _remote_json=$(ssh -i "$REPLICATION_SSH_KEY_PATH" -p "$_rport" -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new "${_ruser}@${_rhost}" "${INSTALL_DIR}/mtproxymax fleet collect-local" 2>/dev/null) || continue
             if [ -n "$_remote_json" ] && echo "$_remote_json" | grep -c '"hostname":' >/dev/null; then
                 echo "$_remote_json" > "${FLEET_DATA_DIR}/node-slave-${_rlbl}.json" 2>/dev/null || true
                 chmod 600 "${FLEET_DATA_DIR}/node-slave-${_rlbl}.json" 2>/dev/null || true
@@ -12433,7 +12655,16 @@ FLEET_JSON
 
 fleet_status() {
     local j
-    fleet_collect_slave_metrics
+    local FLEET_LOCAL_FILE k
+    local -A current=()
+    fleet_collect_slave_metrics || return 1
+    current[$FLEET_LOCAL_FILE]=1
+    if [ "${REPLICATION_ENABLED:-false}" = true ]; then
+        for k in "${!REPL_HOSTS[@]}"; do
+            [ "${REPL_ENABLED[$k]}" = true ] || continue
+            current["$FLEET_DATA_DIR/node-slave-${REPL_LABELS[$k]}.json"]=1
+        done
+    fi
     echo -e "\n  🌐 ${BOLD}全局联邦与集群仪表板（多服务器遥测）：${NC}\n"
     if [ ! -d "$FLEET_DATA_DIR" ] || [ -z "$(ls -A "$FLEET_DATA_DIR"/*.json 2>/dev/null)" ]; then
         echo -e "    ${DIM}（在 ${FLEET_DATA_DIR} 中未找到节点遥测 JSON 文件）${NC}\n"
@@ -12452,12 +12683,17 @@ fleet_status() {
         cpu=$(sed -n 's/.*"cpu_load":"\([^"]*\)".*/\1/p' "$j" 2>/dev/null | head -1)
         ts=$(sed -n 's/.*"timestamp":\([0-9]*\).*/\1/p' "$j" 2>/dev/null | head -1)
         now=$(date +%s)
-        diff=$((now - ${ts:-$now}))
+        [[ "$ts" =~ ^[1-9][0-9]{0,10}$ ]] || ts=0
+        diff=$((now - ts))
         st="🟢"
-        if [ "$diff" -gt 600 ]; then st="🔴 (Stale)"; elif [ "$diff" -gt 300 ]; then st="🟡 (Slow)"; fi
         c=${c:-0}; b=${b:-0}
-        total_conns=$((total_conns + c))
-        total_bytes=$((total_bytes + b))
+        if [ -z "${current[$j]:-}" ] || (( diff > 600 || diff < 0 )); then
+            st="🔴 (Stale)"
+        else
+            if (( diff > 300 )); then st="🟡 (Slow)"; fi
+            total_conns=$((total_conns + c))
+            total_bytes=$((total_bytes + b))
+        fi
         local b_human; b_human=$(format_bytes "$b")
         printf "  %-20s %-18s %-14s %-16s %-10s\n" "${st} ${h:-unknown}" "${ip:-unknown}" "${c}" "${b_human}" "${cpu:-0.00}"
     done
@@ -13197,6 +13433,7 @@ telegram_generate_service_script() (
 
 TELEGRAM_SCRIPT
     printf 'INSTALL_DIR=%q\nVERSION=%q\n' "$INSTALL_DIR" "$VERSION" >> "$script_path" || return 1
+    printf 'INSTANCES_FILE=%q\n' "$INSTANCES_FILE" >> "$script_path" || return 1
     printf 'SSL_CONF_FILE=%q\nCLOUD_BACKUP_FILE=%q\nSPEED_LIMITS_FILE=%q\n' \
         "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE" "$SPEED_LIMITS_FILE" >> "$script_path" || return 1
     cat >> "$script_path" << 'TELEGRAM_SCRIPT' || return 1
@@ -13212,7 +13449,7 @@ TELEGRAM_SCRIPT
     # Share implementations without requiring the installed manager at runtime.
     # Normalize Bash's "name ()" output for consumers that extract functions.
     declare -f _normalize_byte_metrics _valid_byte_metrics _complete_byte_metrics \
-        validate_happy_hours_win check_in_happy_hours _quota_paused _traffic_metrics \
+        validate_happy_hours_win check_in_happy_hours _quota_paused _traffic_metrics _merge_instance_metrics \
         _global_sample _traffic_locked _persist_traffic _publish_traffic \
         _lock_fd _flock_supports_wait _iso_to_epoch _qr_png domain_to_hex \
         format_bytes format_human_bytes format_duration is_proxy_running \
@@ -13225,13 +13462,21 @@ get_proxy_stats() { get_stats "$@"; }
 
 # Load settings (inline minimal version)
 load_tg_settings() {
-    local line
-    [ -f "$SETTINGS_FILE" ] || return
-    while IFS= read -r line; do
-        [[ "$line" =~ ^[[:space:]]*# ]] && continue
-        [[ "$line" =~ ^[[:space:]]*$ ]] && continue
-        if [[ "$line" =~ ^([A-Z_][A-Z0-9_]*)=\'([^\']*)\'$ ]]; then
-            local key="${BASH_REMATCH[1]}" val="${BASH_REMATCH[2]}"
+    local line key val
+    PROXY_PORT=443 PROXY_METRICS_PORT=9090 PROXY_DOMAIN=cloudflare.com PROXY_CONCURRENCY=8192
+    PROXY_CPUS="" PROXY_MEMORY="" CUSTOM_IP="" PROXY_PROTOCOL=false PROXY_PROTOCOL_TRUSTED_CIDRS=""
+    MASKING_ENABLED=true MASKING_HOST="" MASKING_PORT=443 AD_TAG="" GEOBLOCK_MODE=blacklist
+    BLOCKLIST_COUNTRIES="" AUTO_UPDATE_ENABLED=true TELEGRAM_ENABLED=false TELEGRAM_BOT_TOKEN=""
+    TELEGRAM_CHAT_ID="" TELEGRAM_INTERVAL=6 TELEGRAM_SERVER_LABEL=MTProxyMax TELEGRAM_ALERTS_ENABLED=true
+    TELEGRAM_HISTORY_ENABLED=true TELEGRAM_HISTORY_INTERVAL_MIN=5 TELEGRAM_HISTORY_RETENTION_DAYS=7
+    TELEGRAM_REPORT_DETAIL=auto LOCKDOWN_MODE=false QOS_LIMIT_MBPS=0 HAPPY_HOURS_WINDOW=""
+    PORT_POOL_PORTS="" STEALTH_PRESET=normal COVER_WATCHDOG_ENABLED=false DDNS_ENABLED=false DDNS_RECORD_NAME=""
+    [ -f "$SETTINGS_FILE" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [[ "$line" =~ ^([A-Z_][A-Z0-9_]*)=\'([^\']*)\'$ ]] ||
+           [[ "$line" =~ ^([A-Z_][A-Z0-9_]*)=\"([^\"]*)\"$ ]] ||
+           [[ "$line" =~ ^([A-Z_][A-Z0-9_]*)=([^[:space:]]*)$ ]]; then
+            key="${BASH_REMATCH[1]}" val="${BASH_REMATCH[2]}"
             case "$key" in
                 PROXY_PORT|PROXY_DOMAIN|PROXY_METRICS_PORT|PROXY_CONCURRENCY|\
                 PROXY_CPUS|PROXY_MEMORY|CUSTOM_IP|PROXY_PROTOCOL|PROXY_PROTOCOL_TRUSTED_CIDRS|MASKING_ENABLED|MASKING_HOST|MASKING_PORT|\
@@ -13243,26 +13488,30 @@ load_tg_settings() {
                     printf -v "$key" '%s' "$val" ;;
             esac
         fi
-    done < "$SETTINGS_FILE"
+    done < "$SETTINGS_FILE" || return 1
+    [[ "$PROXY_PORT" =~ ^[1-9][0-9]{0,4}$ && "$PROXY_PORT" -le 65535 ]] || PROXY_PORT=443
+    [[ "$PROXY_METRICS_PORT" =~ ^[1-9][0-9]{0,4}$ && "$PROXY_METRICS_PORT" -le 65535 ]] || PROXY_METRICS_PORT=9090
+    [[ "$TELEGRAM_CHAT_ID" =~ ^-?[0-9]+$ ]] || TELEGRAM_CHAT_ID=""
+    [[ "$TELEGRAM_INTERVAL" =~ ^(0|[1-9][0-9]*)$ ]] || TELEGRAM_INTERVAL=6
+    [[ "$TELEGRAM_HISTORY_INTERVAL_MIN" =~ ^(0|[1-9][0-9]*)$ ]] || TELEGRAM_HISTORY_INTERVAL_MIN=5
+    [[ "$TELEGRAM_HISTORY_RETENTION_DAYS" =~ ^[1-9][0-9]*$ ]] || TELEGRAM_HISTORY_RETENTION_DAYS=7
 }
 
-# IP cache (refreshed every 5 minutes)
-_TG_IP_CACHE=""
-_TG_IP_CACHE_AGE=0
+# Commands run in subshells. Share a short-lived, atomic cache within the daemon.
 get_cached_ip() {
-    # Return custom IP if configured
-    if [ -n "${CUSTOM_IP}" ]; then
-        echo "${CUSTOM_IP}"; return 0
+    if [ -n "${CUSTOM_IP:-}" ]; then echo "$CUSTOM_IP"; return 0; fi
+    local now age ip tmp cache="$INSTALL_DIR/.tg-ip-$$"
+    now=$(date +%s) || return 1
+    if [ -f "$cache" ] && read -r age ip < "$cache" &&
+       [[ "$age" =~ ^[0-9]+$ && "$ip" =~ ^[0-9a-fA-F.:]+$ ]] &&
+       (( now >= age && now - age < 300 )); then
+        echo "$ip"
+        return 0
     fi
-    local now; now=$(date +%s)
-    if [ -n "$_TG_IP_CACHE" ] && [ $(( now - _TG_IP_CACHE_AGE )) -lt 300 ]; then
-        echo "$_TG_IP_CACHE"; return 0
-    fi
-    local ip
-    ip=$(curl -s --max-time 3 https://api.ipify.org 2>/dev/null || echo "")
-    if [ -n "$ip" ]; then
-        _TG_IP_CACHE="$ip"
-        _TG_IP_CACHE_AGE=$now
+    ip=$(curl -fsS --max-time 3 https://api.ipify.org 2>/dev/null) || return 1
+    [[ "$ip" =~ ^[0-9a-fA-F.:]+$ ]] || return 1
+    if tmp=$(mktemp "$INSTALL_DIR/.tg-ip-XXXXXX"); then
+        printf '%s %s\n' "$now" "$ip" > "$tmp" && mv "$tmp" "$cache" || rm -f "$tmp"
     fi
     echo "$ip"
 }
@@ -13673,7 +13922,9 @@ is_running() {
 }
 
 get_stats() {
-    local m=$(curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null | _normalize_byte_metrics)
+    local m
+    m=$(curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null | _normalize_byte_metrics) || m=""
+    m=$(_merge_instance_metrics "$m") || m=""
     [ -z "$m" ] && echo "0 0 0" && return
     echo "$m" | awk '
         /^telemt_user_octets_from_client_total\{/ {i+=$NF}
@@ -13799,11 +14050,6 @@ load_traffic() {
 }
 
 _FLOCK_WAIT_SUPPORTED=""
-save_traffic() {
-    _traffic_locked _daemon_traffic_locked _save_traffic_locked ||
-        { echo "mtproxymax: traffic not saved" >&2; return 1; }
-}
-
 _daemon_traffic_locked() {
     local dir="${INSTALL_DIR}/relay_stats"
     mkdir -p "$dir" || return 1
@@ -16748,7 +16994,7 @@ history_top() {
 
 # Drop samples older than the retention window. This is the only read-modify-
 # write against the store, so it takes a lock — on fd 8, NOT the fd 9 that
-# save_traffic holds, because bash file descriptors are process-global and
+# update_traffic holds, because bash file descriptors are process-global and
 # reusing 9 here would close the traffic lock mid-critical-section.
 #
 # A `command -v flock` guard is not sufficient on its own: busybox ships a flock
@@ -16883,7 +17129,7 @@ exec 7>"$INSTALL_DIR/mtproxymax-telegram.lock" || exit 1
 if command -v flock >/dev/null 2>&1; then
     flock -n 7 || { echo "Telegram 服务已在运行" >&2; exit 0; }
 fi
-trap 'rm -f "$PID_FILE"' EXIT
+trap 'rm -f "$PID_FILE" "$INSTALL_DIR/.tg-ip-$$"' EXIT
 trap 'exit 0' TERM INT
 echo "$$" > "$PID_FILE"
 mkdir -p "$(dirname "$OFFSET_FILE")"
@@ -16914,10 +17160,10 @@ while true; do
     _report_interval=$(( ${TELEGRAM_INTERVAL:-6} * 3600 ))
     # Update traffic counters every 60 seconds (always, even if bot is disabled)
     _now=$(date +%s)
-    if [ $((_now - _last_traffic_update)) -ge 60 ] && [ ! -e "$INSTALL_DIR/relay_stats/.restore_pending" ] && is_running; then
+    if [ $((_now - _last_traffic_update)) -ge 60 ] && [ ! -e "$INSTALL_DIR/relay_stats/.restore_pending" ] &&
+       { is_running || [ -s "$INSTANCES_FILE" ]; }; then
         _last_traffic_update=$_now
-        # Deliberately not silenced: save_traffic() reports a failed lock on stderr, and
-        # discarding that is what let unpersisted counters go unnoticed in production.
+        # Keep lock and persistence failures visible on stderr.
         update_traffic
 
         # Flush a history sample on its own coarser timer, so a bucket spans the
@@ -17199,37 +17445,41 @@ declare -a REPL_ENABLED=()
 declare -a REPL_LAST_SYNC=()
 declare -a REPL_STATUS=()
 
-# Save replication.conf
-save_replication() {
-    mkdir -p "$INSTALL_DIR"
-    local tmp
-    tmp=$(_mktemp) || { log_error "无法创建临时文件"; return 1; }
+# Hold the sync lock across read, validation, mutation and atomic publication.
+_replication_locked() {
+    if [ "${_repl_locked:-}" = true ]; then "$@"; return; fi
+    local _repl_locked=true lock="$INSTALL_DIR/.mtproxymax-sync.lock" rc=0
+    mkdir -p "$INSTALL_DIR" || return 1
+    if command -v flock >/dev/null 2>&1; then
+        {
+            _lock_fd 201 || { log_error "无法获取复制配置锁"; return 1; }
+            "$@"
+        } 201>"$lock"
+    else
+        mkdir "$lock.d" 2>/dev/null || return 1
+        "$@" || rc=$?
+        rmdir "$lock.d" || return 1
+        return "$rc"
+    fi
+}
+
+save_replication() { _replication_locked _save_replication_locked; }
+_save_replication_locked() (
+    trap 'if [ -n "${tmp:-}" ]; then rm -f "$tmp"; fi' EXIT
+    local tmp=""
+    tmp=$(_mktemp "$INSTALL_DIR") || { log_error "无法创建临时文件"; return 1; }
 
     {
-        echo "# MTProxyMax 复制从节点 — v${VERSION}"
-        echo "# Format: HOST|PORT|LABEL|ENABLED|LAST_SYNC|STATUS"
-        echo "# 请勿手动编辑，请使用 'mtproxymax replication' 命令"
+        printf '%s\n' "# MTProxyMax 复制从节点 — v${VERSION}" \
+            "# Format: HOST|PORT|LABEL|ENABLED|LAST_SYNC|STATUS" \
+            "# 请勿手动编辑，请使用 'mtproxymax replication' 命令" || return 1
         local i
         for i in "${!REPL_HOSTS[@]}"; do
-            echo "${REPL_HOSTS[$i]}|${REPL_PORTS[$i]}|${REPL_LABELS[$i]}|${REPL_ENABLED[$i]}|${REPL_LAST_SYNC[$i]}|${REPL_STATUS[$i]}"
+            printf '%s|%s|%s|%s|%s|%s\n' "${REPL_HOSTS[$i]}" "${REPL_PORTS[$i]}" "${REPL_LABELS[$i]}" \
+                "${REPL_ENABLED[$i]}" "${REPL_LAST_SYNC[$i]}" "${REPL_STATUS[$i]}" || return 1
         done
-    } > "$tmp"
-
-    chmod 600 "$tmp"
-    # Serialise with sync-timer flock to prevent lost-update races with save_sync_status()
-    # No 2>/dev/null here: `exec` with only redirections applies to the whole shell, so it
-    # would silence stderr for the rest of the process — including the log_error below,
-    # which is exactly the failure this function is supposed to report.
-    exec 201>"${INSTALL_DIR:-/opt/mtproxymax}/.mtproxymax-sync.lock" || true
-    if ! _lock_fd 201; then
-        log_error "无法获取复制配置锁"
-        rm -f "$tmp"
-        exec 201>&-
-        return 1
-    fi
-    mv "$tmp" "$REPLICATION_FILE"
-    exec 201>&- || true
-}
+    } > "$tmp" && mv "$tmp" "$REPLICATION_FILE" || return 1
+)
 
 # Load replication.conf
 load_replication() {
@@ -17262,7 +17512,8 @@ load_replication() {
 }
 
 # Add a slave server
-replication_add() {
+replication_add() { _replication_locked _replication_add_locked "$@"; }
+_replication_add_locked() {
     local host="${1:-}" port="${2:-22}" label="${3:-}"
 
     if [ "${REPLICATION_ROLE}" = "slave" ]; then
@@ -17286,7 +17537,8 @@ replication_add() {
         return 1
     fi
 
-    load_replication
+    [[ "$label" != *[$'|\r\n/']* ]] || { log_error "从节点标签无效"; return 1; }
+    load_replication || return 1
     local i
     for i in "${!REPL_HOSTS[@]}"; do
         if [ "${REPL_HOSTS[$i]}" = "$host" ]; then
@@ -17304,12 +17556,13 @@ replication_add() {
     REPL_LAST_SYNC+=("0")
     REPL_STATUS+=("unknown")
 
-    save_replication
+    save_replication || { load_replication; log_error "无法保存复制配置"; return 1; }
     log_success "Slave '${label}' (${host}:${port}) added"
 }
 
 # 移除从节点 by host or label
-replication_remove() {
+replication_remove() { _replication_locked _replication_remove_locked "$@"; }
+_replication_remove_locked() {
     local target="${1:-}"
 
     if [ "${REPLICATION_ROLE}" = "slave" ]; then
@@ -17322,7 +17575,7 @@ replication_remove() {
         return 1
     fi
 
-    load_replication
+    load_replication || return 1
 
     local idx=-1 i
     for i in "${!REPL_HOSTS[@]}"; do
@@ -17355,7 +17608,7 @@ replication_remove() {
     REPL_LAST_SYNC=("${new_last_sync[@]+"${new_last_sync[@]}"}")
     REPL_STATUS=("${new_status[@]+"${new_status[@]}"}")
 
-    save_replication
+    save_replication || { load_replication; log_error "无法保存复制配置"; return 1; }
     log_success "Slave '${label}' removed"
 }
 
@@ -17516,7 +17769,8 @@ do_sync() {
     done
     # Always exclude these critical files — must never be overwritten on slave
     exclude_args+=(--exclude="settings.conf" --exclude="replication.conf" --exclude="fleet_data" --exclude=".ssh")
-    exclude_args+=(--exclude=".secrets.*" --exclude=".backup-check.*" --exclude="*.lock" --exclude="*.lock.d" --exclude=".secret-write.d")
+    exclude_args+=(--exclude=".secrets.*" --exclude=".backup-check.*" --exclude="*.lock" --exclude="*.lock.d" --exclude=".secret-write.d"
+        --exclude=".tg-ip-*" --exclude=".mtpm-htb*" --exclude=".mtpm-netem*" --exclude=".mtpm-qos*")
 
     local delete_flag=""
     [ "${REPLICATION_DELETE_EXTRA:-true}" = "true" ] && delete_flag="--delete"
@@ -17560,12 +17814,15 @@ do_sync() {
 
 main() {
     # Prevent overlapping sync runs
-    exec 200>"${LOCK_FILE}" || true
+    exec 200>"${LOCK_FILE}" || exit 1
     if command -v flock &>/dev/null; then
         flock -n 200 || {
             echo "[$(date '+%Y-%m-%d %H:%M:%S')] 跳过：另一项同步正在运行" >> "${REPLICATION_LOG}"
             exit 0
         }
+    else
+        mkdir "$LOCK_FILE.d" 2>/dev/null || exit 1
+        trap 'rmdir "$LOCK_FILE.d"' EXIT
     fi
 
     load_sync_settings
@@ -17809,7 +18066,7 @@ replication_setup_wizard() {
             -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
             "${REPLICATION_SSH_USER}@${slave_host}" "echo ok" &>/dev/null; then
             echo -e "${GREEN}OK${NC}"
-            replication_add "$slave_host" "$slave_port" "$slave_label"
+            replication_add "$slave_host" "$slave_port" "$slave_label" || return 1
         else
             echo -e "${RED}失败${NC}"
             log_error "SSH 连接失败，未添加从节点。修复后请运行：mtproxymax replication add ${slave_host} ${slave_port} ${slave_label}"
@@ -18000,7 +18257,7 @@ replication_reset() {
     REPLICATION_ENABLED="false"
     REPLICATION_ROLE="standalone"
     save_settings
-    rm -f "${REPLICATION_FILE}"
+    _replication_locked rm -f "$REPLICATION_FILE" || return 1
     rm -rf "${REPLICATION_SSH_DIR}"
     log_success "复制配置已移除"
 }
@@ -18495,7 +18752,9 @@ uninstall() {
     traffic_tracking_teardown
 
     log_info "正在移除 QoS 带宽整形和扫描器防护..."
-    speed_limit_clear 2>/dev/null || true
+    speed_limit_clear || log_warn "未能清除本项目的 HTB 规则"
+    _clear_netem || log_warn "未能清除回环测试规则"
+    QOS_LIMIT_MBPS=0 apply_qos_rules || log_warn "未能清除全局单 IP 限速"
     scanner_shield_off 2>/dev/null || true
     syn_shield_off 2>/dev/null || true
 
@@ -18702,6 +18961,9 @@ _remove_one_instance() (
     trap 'rm -rf -- "$work"' EXIT
     _snapshot_files "$work" "$INSTANCES_FILE" "$file" || return 1
     trap 'trap - EXIT; log_error "移除操作中断，请检查 $cname 和备份 $work"; exit 1' INT TERM HUP
+    if [ "$state" = running ]; then
+        flush_traffic_to_disk || log_warn "移除副实例前未能保存流量计数"
+    fi
     unset 'INSTANCE_PORTS[idx]' 'INSTANCE_METRICS_PORTS[idx]' 'INSTANCE_ENABLED[idx]' 'INSTANCE_LABELS[idx]'
     save_instances || { log_error "保存实例清单失败，已取消移除"; return 1; }
     if [ "$state" = running ]; then
@@ -19115,13 +19377,15 @@ _json_escape() {
 
 show_status_json() {
     local status="stopped" uptime_secs=0 traffic_in=0 traffic_out=0 connections=0
+    local view_metrics
+    view_metrics=$(_fetch_metrics) || view_metrics=""
     if is_proxy_running; then
         status="running"
         uptime_secs=$(get_proxy_uptime 2>/dev/null) || uptime_secs=0
-        read -r traffic_in traffic_out connections <<< "$(get_cumulative_proxy_stats)"
+        read -r traffic_in traffic_out connections <<< "$(get_cumulative_proxy_stats "$view_metrics")"
     fi
 
-    _load_all_cumulative_user_stats 2>/dev/null
+    _load_all_cumulative_user_stats "$view_metrics" 2>/dev/null
 
     local engine_ver
     engine_ver=$(get_telemt_version 2>/dev/null) || engine_ver="unknown"
@@ -20497,7 +20761,7 @@ cli_main() {
                     check_root
                     load_settings
                     load_secrets
-                    _traffic_locked _reset_traffic_locked users && _apply_traffic_reset
+                    ipqos_locked _secret_change_locked _manual_reset_locked users
                     ;;
                 help|--help|-h)
                     echo ""
@@ -20516,9 +20780,10 @@ cli_main() {
                     echo ""
                     draw_header "流量"
                     local t_in t_out conns
-                    read -r t_in t_out conns <<< "$(get_cumulative_proxy_stats)"
-                    # Batch-load all user stats
-                    _load_all_cumulative_user_stats 2>/dev/null
+                    local view_metrics
+                    view_metrics=$(_fetch_metrics) || view_metrics=""
+                    read -r t_in t_out conns <<< "$(get_cumulative_proxy_stats "$view_metrics")"
+                    _load_all_cumulative_user_stats "$view_metrics" 2>/dev/null
                     echo ""
                     echo -e "  ${BOLD}Total:${NC} ${SYM_DOWN} $(format_bytes "$t_in")  ${SYM_UP} $(format_bytes "$t_out")  ${BOLD}Connections:${NC} ${conns}"
                     echo ""
@@ -21033,6 +21298,7 @@ cli_main() {
             case "$sub" in
                 status|"") fleet_status ;;
                 collect) fleet_collect_slave_metrics ;;
+                collect-local) fleet_collect_slave_metrics local ;;
                 *) log_error "用法： mtproxymax fleet [status|collect]"; return 1 ;;
             esac
             ;;
@@ -21226,13 +21492,11 @@ show_speed_limit_menu() {
                 press_any_key
                 ;;
             3)
-                speed_limit_apply
-                log_success "内核 QoS 规则已刷新"
+                speed_limit_apply && log_success "内核 QoS 规则已刷新"
                 press_any_key
                 ;;
             4)
-                speed_limit_clear
-                log_success "所有 QoS 规则已清除"
+                speed_limit_clear && log_success "已清除本项目的 HTB 规则"
                 press_any_key
                 ;;
             0|q|Q|"") return ;;
@@ -22976,9 +23240,10 @@ show_traffic_menu() {
     fi
 
     local t_in t_out conns
-    read -r t_in t_out conns <<< "$(get_cumulative_proxy_stats)"
-
-    # Batch-load all user stats in one pass
+    local view_metrics
+    view_metrics=$(_fetch_metrics) || view_metrics=""
+    read -r t_in t_out conns <<< "$(get_cumulative_proxy_stats "$view_metrics")"
+    _load_all_cumulative_user_stats "$view_metrics" 2>/dev/null
     _load_all_cumulative_user_stats 2>/dev/null
 
     echo ""

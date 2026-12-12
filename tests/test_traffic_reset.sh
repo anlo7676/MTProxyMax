@@ -69,7 +69,7 @@ assert_eq "user live baseline is saved" "alice|120|340" "$(grep '^alice|' "$STAT
 assert_eq "daemon reset command is queued" "user|alice|120|340" "$(cat "$STATS_DIR/.traffic_reset_pending")"
 
 # Extract and exercise the exact self-contained daemon helper. Its stale
-# in-memory counters must be replaced before save_traffic writes again.
+# in-memory counters must be replaced before the daemon writes again.
 telegram_generate_service_script
 awk '/^apply_pending_traffic_resets\(\)/,/^}/' "$INSTALL_DIR/mtproxymax-telegram.sh" > "$TEST_TMPDIR/apply-reset.sh"
 source "$TEST_TMPDIR/apply-reset.sh"

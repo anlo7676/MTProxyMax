@@ -73,7 +73,7 @@ flush_traffic_to_disk
     source "$INSTALL_DIR/prelude"
     _cum_in=999; _cum_out=888
     update_traffic
-    save_traffic
+    _traffic_locked _daemon_traffic_locked _save_traffic_locked
     grep -qx '101|201' "$TRAFFIC_FILE"
     test -s "$STATS_DIR/.traffic_reset_pending"
     # A successful replacement clears the suspension. Its first counters
