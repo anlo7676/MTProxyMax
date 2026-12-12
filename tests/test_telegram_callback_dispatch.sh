@@ -97,7 +97,6 @@ tg_answer_cb() { printf '%s|%s|%s\n' "$1" "$2" "$3" >> "$ANSWERS"; }
 # $4 is the keyboard markup — the assertions about which buttons a view offers
 # read it, so it must be captured alongside the body.
 tg_edit() { printf 'edit|%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" >> "$EDITS"; }
-tg_edit_markup() { printf 'markup|%s|%s|%s\n' "$1" "$2" "$3" >> "$EDITS"; }
 tg_send_to() { printf '%s|%s\n' "$1" "$2" >> "$SENDS"; }
 tg_send() { printf 'admin|%s\n' "$*" >> "$SENDS"; }
 load_tg_settings() { :; }

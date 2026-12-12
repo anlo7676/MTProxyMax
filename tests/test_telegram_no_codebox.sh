@@ -102,7 +102,6 @@ CALLS="$TEST_TMPDIR/calls.log"
 _check_tg_role() { echo "superadmin"; }
 EDIT="$TEST_TMPDIR/edit.txt"
 tg_edit() { printf '%s\n%s' "$3" "$4" > "$EDIT"; }
-tg_edit_markup() { printf '%s' "$3" > "$EDIT"; }
 tg_answer_cb() { :; }
 tg_send() { printf 'admin|%s\n' "$*" >> "$SENDS"; }
 tg_send_to() { printf '%s|%s\n' "$1" "$2" >> "$SENDS"; }

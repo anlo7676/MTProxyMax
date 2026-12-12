@@ -80,7 +80,6 @@ telemt_connections_bad_total 2'
 
 _fetch_metrics_raw() { printf '%s\n' "$METRICS"; }
 is_proxy_running() { return 0; }
-_load_all_cumulative_user_stats() { :; }
 draw_header() { :; }
 log_error() { :; }
 
@@ -95,8 +94,9 @@ assert_eq "fixture carries the _total counter names" "4" \
 assert_eq "global totals come from the _total counters" \
     "801502231 39774071744 12" "$(get_proxy_stats)"
 
+_load_all_cumulative_user_stats
 assert_eq "per-user totals come from the _total counters" \
-    "801502131 39774071544 7" "$(get_user_stats alice)"
+    "801502131 39774071544 7" "${_batch_cum_in[alice]} ${_batch_cum_out[alice]} ${_batch_cum_conns[alice]}"
 
 # The connection figures in the two assertions above come from
 # telemt_user_connections_current, which telemt never renamed — so they double as the

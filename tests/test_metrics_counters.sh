@@ -48,11 +48,12 @@ telemt_user_connections_current{user=\"alice\"} 3
 telemt_user_connections_current{user=\"bob\"} 2"
     : > "$STATS_DIR/user_traffic"
     : > "$STATS_DIR/user_traffic_snapshot"
+    : > "$STATS_DIR/global_user_snapshot"
     printf '0|0\n' > "$STATS_DIR/cumulative_traffic"
     printf '0|0\n' > "$STATS_DIR/global_traffic_snapshot"
     assert_eq "global counters ($suffix)" '170 410 5' "$(get_proxy_stats)"
-    assert_eq "single user counters ($suffix)" '120 340 3' "$(get_user_stats alice)"
     _load_all_cumulative_user_stats
+    assert_eq "per-user connections ($suffix)" '3' "${_batch_cum_conns[alice]}"
     assert_eq "batch user counters ($suffix)" '120|340' "${_batch_cum_in[alice]}|${_batch_cum_out[alice]}"
     flush_traffic_to_disk
     assert_eq "persisted global traffic ($suffix)" '170|410' "$(cat "$STATS_DIR/cumulative_traffic")"

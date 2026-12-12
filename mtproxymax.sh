@@ -79,15 +79,10 @@ readonly RED='\033[0;31m'
 readonly GREEN='\033[0;32m'
 readonly YELLOW='\033[0;33m'
 readonly BLUE='\033[0;34m'
-readonly MAGENTA='\033[0;35m'
 readonly CYAN='\033[0;36m'
 readonly WHITE='\033[1;37m'
 readonly BOLD='\033[1m'
 readonly DIM='\033[2m'
-readonly ITALIC='\033[3m'
-readonly UNDERLINE='\033[4m'
-readonly BLINK='\033[5m'
-readonly REVERSE='\033[7m'
 readonly NC='\033[0m'
 
 # Bright colors for retro feel
@@ -95,16 +90,10 @@ readonly BRIGHT_GREEN='\033[1;32m'
 readonly BRIGHT_CYAN='\033[1;36m'
 readonly BRIGHT_YELLOW='\033[1;33m'
 readonly BRIGHT_RED='\033[1;31m'
-readonly BRIGHT_MAGENTA='\033[1;35m'
-readonly BRIGHT_WHITE='\033[1;37m'
-readonly BG_BLACK='\033[40m'
-readonly BG_BLUE='\033[44m'
 
 # Box drawing
 readonly BOX_TL='┌' BOX_TR='┐' BOX_BL='└' BOX_BR='┘'
 readonly BOX_H='─' BOX_V='│' BOX_LT='├' BOX_RT='┤'
-readonly BOX_DTL='╔' BOX_DTR='╗' BOX_DBL='╚' BOX_DBR='╝'
-readonly BOX_DH='═' BOX_DV='║' BOX_DLT='╠' BOX_DRT='╣'
 
 # 状态 symbols
 readonly SYM_OK='●'
@@ -114,7 +103,6 @@ readonly SYM_DOWN='↓'
 readonly SYM_CHECK='✓'
 readonly SYM_CROSS='✗'
 readonly SYM_WARN='!'
-readonly SYM_STAR='★'
 
 # Default configuration
 PROXY_PORT=443
@@ -605,6 +593,9 @@ _secret_expiry() {
     local ts="$1" civil zone epoch offset=0
     case "$ts" in 0|never) echo 0; return 0 ;; esac
     [[ "$ts" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && ts+="T23:59:59Z"
+    if [[ "$ts" =~ ^(.+T[0-9]{2}:[0-9]{2}:[0-9]{2})\.[0-9]{1,9}(Z|[+-][0-9]{2}:[0-9]{2})$ ]]; then
+        ts="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+    fi
     [[ "$ts" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$ ]] || return 1
     civil=${BASH_REMATCH[1]}
     zone=${BASH_REMATCH[2]}
@@ -2458,6 +2449,52 @@ get_proxy_stats() {
     echo "${bytes_in:-0} ${bytes_out:-0} ${connections:-0}"
 }
 
+# Global traffic has its own per-user baselines: resetting a user's quota
+# must not reset server traffic. Never interpret disappearance of a series
+# as a restart of every other user's counters.
+_global_sample() {
+    local baseline="$INSTALL_DIR/relay_stats/global_user_snapshot" legacy=0
+    if [ ! -f "$baseline" ]; then
+        baseline="$INSTALL_DIR/relay_stats/user_traffic_snapshot"
+        legacy=1
+        [ -f "$baseline" ] || baseline=/dev/null
+    fi
+    awk -v old_in="${2:-0}" -v old_out="${3:-0}" -v legacy="$legacy" '
+        FILENAME==ARGV[1] {
+            split($0,a,"[|]")
+            if (a[1]~/^[a-zA-Z0-9_-]+$/ && a[2]~/^[0-9]+$/ && a[3]~/^[0-9]+$/) {
+                k=":" a[1]; prev_i[k]=a[2]; prev_o[k]=a[3]; have=1
+            }
+            next
+        }
+        /^telemt_user_octets_(from|to)_client_total\{/ {
+            match($0,/[{,]user="[^"]+"/)
+            k=":" substr($0,RSTART+7,RLENGTH-8)
+            if ($0~/^telemt_user_octets_from_/) {rx[k]+=$NF; ti+=$NF}
+            else {tx[k]+=$NF; to_sum+=$NF}
+        }
+        END {
+            for(k in rx) {
+                di+=(rx[k]<prev_i[k] ? rx[k] : rx[k]-prev_i[k])
+                prev_i[k]=rx[k]
+            }
+            for(k in tx) {
+                do_sum+=(tx[k]<prev_o[k] ? tx[k] : tx[k]-prev_o[k])
+                prev_o[k]=tx[k]
+            }
+            # Legacy counters without a per-user baseline can only use the
+            # old aggregate for the first sample.
+            if (legacy && !have) {
+                di=(ti>=old_in ? ti-old_in : ti)
+                do_sum=(to_sum>=old_out ? to_sum-old_out : to_sum)
+            }
+            printf "%.0f %.0f %.0f %.0f\n",ti,to_sum,di,do_sum
+            for(k in prev_i) prev_o[k]+=0
+            for(k in prev_o) printf "%s|%.0f|%.0f\n",substr(k,2),prev_i[k],prev_o[k]
+        }
+    ' "$baseline" - <<< "$1"
+}
+
 # Get cumulative global traffic (persisted across restarts)
 get_cumulative_proxy_stats() {
     local _stats_dir="${INSTALL_DIR}/relay_stats"
@@ -2478,37 +2515,21 @@ get_cumulative_proxy_stats() {
     [[ "${snap_in:-0}" =~ ^[0-9]+$ ]] || snap_in=0
     [[ "${snap_out:-0}" =~ ^[0-9]+$ ]] || snap_out=0
 
-    local live_in=0 live_out=0 conns=0
+    local metrics sample live_in live_out delta_in delta_out conns=0
     if [ -e "$STATS_DIR/.restore_pending" ]; then
         echo "$saved_in $saved_out 0"
         return 0
     fi
-    read -r live_in live_out conns <<< "$(get_proxy_stats)"
-
-    local delta_in=$((live_in - snap_in))
-    local delta_out=$((live_out - snap_out))
-    [ "$delta_in" -lt 0 ] 2>/dev/null && delta_in=$live_in
-    [ "$delta_out" -lt 0 ] 2>/dev/null && delta_out=$live_out
+    if ! metrics=$(_traffic_metrics "$snap_in" "$snap_out") ||
+       ! sample=$(_global_sample "$metrics" "$snap_in" "$snap_out"); then
+        echo "$saved_in $saved_out 0"
+        return 0
+    fi
+    read -r live_in live_out delta_in delta_out <<< "$sample"
+    conns=$(awk '/^telemt_user_connections_current\{/{s+=$NF} END{printf "%.0f",s}' <<< "$metrics")
 
     echo "$(( saved_in + delta_in )) $(( saved_out + delta_out )) ${conns}"
 }
-
-# Get per-user stats from Prometheus
-# Returns: bytes_in bytes_out connections
-get_user_stats() {
-    local user="$1"
-    local m
-    if m=$(_fetch_metrics); then
-        local i o c
-        i=$(echo "$m" | awk -v u="$user" '$0 ~ "^telemt_user_octets_from_client_total\\{.*user=\"" u "\"" {print $NF}')
-        o=$(echo "$m" | awk -v u="$user" '$0 ~ "^telemt_user_octets_to_client_total\\{.*user=\"" u "\"" {print $NF}')
-        c=$(echo "$m" | awk -v u="$user" '$0 ~ "^telemt_user_connections_current\\{.*user=\"" u "\"" {print $NF}')
-        echo "${i:-0} ${o:-0} ${c:-0}"
-        return
-    fi
-    echo "0 0 0"
-}
-
 
 # Batch-load cumulative stats for ALL users in one pass (avoids N*8 forks)
 # Populates: _batch_cum_in[label], _batch_cum_out[label], _batch_cum_conns[label]
@@ -2543,7 +2564,9 @@ _load_all_cumulative_user_stats() {
 
     # Fetch metrics once
     local _m=""
-    _m=$(_fetch_metrics 2>/dev/null) || true
+    local paused=false
+    _quota_paused && paused=true
+    _m=$(_fetch_metrics 2>/dev/null) || _m=""
 
     # Extract all per-user stats in a single awk pass
     if [ -n "$_m" ]; then
@@ -2552,6 +2575,7 @@ _load_all_cumulative_user_stats() {
             local di=$((_li - si)) doo=$((_lo - so))
             [ "$di" -lt 0 ] 2>/dev/null && di=$_li
             [ "$doo" -lt 0 ] 2>/dev/null && doo=$_lo
+            if $paused; then di=0; doo=0; fi
             _batch_cum_in["$_l"]=$(( ${_saved_in["$_l"]:-0} + di ))
             _batch_cum_out["$_l"]=$(( ${_saved_out["$_l"]:-0} + doo ))
             _batch_cum_conns["$_l"]=${_lc:-0}
@@ -2564,18 +2588,19 @@ _load_all_cumulative_user_stats() {
                 return q ? substr(s, 1, q - 1) : ""
             }
             /^telemt_user_octets_from_client_total\{/ {
-                u = get_user($0); if (u) users_in[u] += $NF
+                u = get_user($0); if (length(u)) users_in[u] += $NF
             }
             /^telemt_user_octets_to_client_total\{/ {
-                u = get_user($0); if (u) users_out[u] += $NF
+                u = get_user($0); if (length(u)) users_out[u] += $NF
             }
             /^telemt_user_connections_current\{/ {
-                u = get_user($0); if (u) users_conns[u] += $NF
+                u = get_user($0); if (length(u)) users_conns[u] += $NF
             }
             END {
                 for (u in users_in) {
                     printf "%s|%.0f|%.0f|%.0f\n", u, users_in[u]+0, users_out[u]+0, users_conns[u]+0
                 }
+                for (u in users_conns) if (!(u in users_in) && !(u in users_out)) printf "%s|0|0|%.0f\n",u,users_conns[u]
                 for (u in users_out) {
                     if (!(u in users_in)) printf "%s|0|%.0f|%.0f\n", u, users_out[u]+0, users_conns[u]+0
                 }
@@ -2762,13 +2787,9 @@ _flush_traffic_locked() {
     _metrics=$(_traffic_metrics "$snap_gin" "$snap_gout") || return 1
     {
         # Global traffic delta
-        local cur_gin cur_gout
-        cur_gin=$(echo "$_metrics" | awk '/^telemt_user_octets_from_client_total\{/{s+=$NF}END{printf "%.0f",s}')
-        cur_gout=$(echo "$_metrics" | awk '/^telemt_user_octets_to_client_total\{/{s+=$NF}END{printf "%.0f",s}')
-        cur_gin=${cur_gin:-0}; cur_gout=${cur_gout:-0}
-        local gd_in=$((cur_gin - snap_gin)) gd_out=$((cur_gout - snap_gout))
-        [ "$gd_in" -lt 0 ] 2>/dev/null && gd_in=$cur_gin
-        [ "$gd_out" -lt 0 ] 2>/dev/null && gd_out=$cur_gout
+        local cur_gin cur_gout gd_in gd_out global_sample
+        global_sample=$(_global_sample "$_metrics" "$snap_gin" "$snap_gout") || return 1
+        read -r cur_gin cur_gout gd_in gd_out <<< "$global_sample"
         cum_in=$((cum_in + gd_in))
         cum_out=$((cum_out + gd_out))
 
@@ -2809,6 +2830,7 @@ _persist_traffic() (
     local dir="$1" mode="$2" tmp user f
     local -a files=(cumulative_traffic user_traffic user_traffic_snapshot global_traffic_snapshot)
     if [ "$mode" = flush ]; then files+=(.traffic_reset_pending); fi
+    if [ -n "${global_sample:-}" ]; then files+=(global_user_snapshot); fi
     tmp=$(mktemp -d "$dir/.traffic.XXXXXX") || return 1
     trap 'rm -rf -- "$tmp"' EXIT
     for f in "${files[@]}"; do
@@ -2835,6 +2857,9 @@ _persist_traffic() (
             echo "$user|${_prev_user_in[$user]:-0}|${_prev_user_out[$user]:-0}" >> "$tmp/user_traffic_snapshot" || return 1
         done
         echo "$_prev_total_in|$_prev_total_out" > "$tmp/global_traffic_snapshot" || return 1
+    fi
+    if [ -n "${global_sample:-}" ]; then
+        sed '1d' <<< "$global_sample" > "$tmp/global_user_snapshot" || return 1
     fi
     _publish_traffic
 )
@@ -3332,6 +3357,7 @@ _secret_toggle_locked() {
         fi
     fi
 
+    _set_quota_suspension "$label" "${3:-manual}" "${SECRETS_CREATED[$idx]}" || return 1
     save_secrets || return 1
     reload_proxy_config || return 1
 
@@ -3561,6 +3587,7 @@ _secret_reenable_locked() {
     fi
     [ "${SECRETS_ENABLED[$idx]}" != true ] || return 0
     SECRETS_ENABLED[$idx]=true
+    _set_quota_suspension "$label" clear || return 1
     save_secrets || return 1
     load_settings || return 1
     if [ "${QUOTA_ENFORCEMENT_MODE:-manager}" = engine ]; then
@@ -3575,9 +3602,9 @@ _secret_reenable_locked() {
     log_success "密钥 '$label' 已重新启用"
 }
 
-# Reset traffic counters for a secret (or all)
+# A label, including the literal "all", always identifies one account here.
 secret_reset_traffic() {
-    _traffic_locked _reset_traffic_locked users "${1:-}" || return 1
+    _traffic_locked _reset_traffic_locked user "${1:-}" || return 1
     _apply_traffic_reset "${2:-}"
 }
 
@@ -3595,19 +3622,19 @@ _apply_traffic_reset() {
 # Stage counters, baselines, alerts and daemon notification as one update.
 _reset_traffic_locked() (
     umask 077
-    local mode="$1" label="${2-all}" dir="$STATS_DIR" tmp f metrics totals row i found=false
+    local mode="$1" label="${2:-}" dir="$STATS_DIR" tmp f metrics totals row i found=false
     local -a files=(.traffic_reset_pending)
     [ ! -e "$dir/.restore_pending" ] || { log_error "请先重启代理以完成恢复"; return 1; }
-    if [ "$label" != all ]; then
-        [ -n "$label" ] || { log_error "请指定密钥标签或 all"; return 1; }
+    if [ "$mode" = user ]; then
+        [ -n "$label" ] || { log_error "请指定密钥标签"; return 1; }
         for i in "${SECRETS_LABELS[@]}"; do
             if [ "$i" = "$label" ]; then found=true; break; fi
         done
         $found || { log_error "密钥 '$label' 未找到"; return 1; }
     fi
-    if [ "$mode" != users ]; then files+=(cumulative_traffic global_traffic_snapshot); fi
+    if [ "$mode" = global ] || [ "$mode" = both ]; then files+=(cumulative_traffic global_traffic_snapshot global_user_snapshot); fi
     if [ "$mode" != global ]; then files+=(user_traffic user_traffic_snapshot .quota_alerts_sent); fi
-    if [ "$mode" = users ]; then
+    if [ "$mode" = user ] || [ "$mode" = users ]; then
         metrics=$(_fetch_metrics | _normalize_byte_metrics) && _valid_byte_metrics "$metrics" &&
             metrics=$(_complete_byte_metrics "$metrics") || { log_error "实时指标不可用"; return 1; }
     else
@@ -3622,33 +3649,34 @@ _reset_traffic_locked() (
         cp -p "$dir/$f" "$tmp/$f.old" || return 1
         if [ "$f" = .traffic_reset_pending ]; then
             cat "$dir/$f" > "$tmp/$f" || return 1
-        elif [ "$label" != all ]; then
+        elif [ "$mode" = user ]; then
             awk -F'|' -v u="$label" '(":" $1)!=(":" u)' "$dir/$f" > "$tmp/$f" || return 1
         fi
     done
-    if [ "$mode" != users ]; then
-        totals=$(awk '/^telemt_user_octets_from_client_total\{/{rx+=$NF}
-            /^telemt_user_octets_to_client_total\{/{tx+=$NF}
-            END{printf "%.0f|%.0f",rx,tx}' <<< "$metrics") || return 1
+    if [ "$mode" = global ] || [ "$mode" = both ]; then
+        local sample
+        sample=$(_global_sample "$metrics") || return 1
+        sed '1d' <<< "$sample" > "$tmp/global_user_snapshot" || return 1
+        totals=$(awk 'NR==1{print $1 "|" $2}' <<< "$sample") || return 1
         echo '0|0' > "$tmp/cumulative_traffic" &&
             echo "$totals" > "$tmp/global_traffic_snapshot" &&
             echo "global|$totals" >> "$tmp/.traffic_reset_pending" || return 1
     fi
     if [ "$mode" != global ]; then
-        row=$(awk -v target="$label" '
+        row=$(awk -v mode="$mode" -v target="$label" '
             /^telemt_user_octets_(from|to)_client_total\{/ {
                 match($0,/[{,]user="[^"]+"/)
                 k=":" substr($0,RSTART+7,RLENGTH-8)
-                if (target!="all" && k!=(":" target)) next
+                if (mode=="user" && k!=(":" target)) next
                 seen[k]=1
                 if ($0~/^telemt_user_octets_from_/) rx[k]+=$NF; else tx[k]+=$NF
             }
             END {
-                if (target!="all") seen[":" target]=1
+                if (mode=="user") seen[":" target]=1
                 for (k in seen) printf "%s|%.0f|%.0f\n",substr(k,2),rx[k],tx[k]
             }' <<< "$metrics") || return 1
         printf '%s\n' "$row" >> "$tmp/user_traffic_snapshot" || return 1
-        if [ "$label" = all ]; then
+        if [ "$mode" != user ]; then
             echo users-all >> "$tmp/.traffic_reset_pending" || return 1
         else
             echo "user|$row" >> "$tmp/.traffic_reset_pending" || return 1
@@ -3752,6 +3780,39 @@ _secret_rename_locked() {
 
 # Apply all prefix changes in one pass. A destination can itself be a
 # source. Drop stale rows at the destination instead of inheriting them.
+# Archive only durable account state, never the engine's live counter baselines.
+_archive_account_state() {
+    local label="$1" file state="$INSTALL_DIR/secrets_archive_state.conf"
+    touch "$state" && chmod 600 "$state" || return 1
+    # A voucher may be the only linked record before the first traffic sample.
+    printf '%s|account|\n' "$label" >> "$state" || return 1
+    for file in "$_TAGS_FILE" "$_QUOTA_RESET_FILE" "$_QUOTA_RESET_LOG" "$_AUTO_ROTATE_LOG" "$STATS_DIR/user_traffic" "$STATS_DIR/.quota_disabled"; do
+        [ -f "$file" ] || continue
+        awk -F'|' -v u="$label" -v f="${file##*/}" '(":" $1)==(":" u) {print u "|" f "|" $0}' "$file" >> "$state" || return 1
+    done
+    if [ -f "$INSTALL_DIR/pools.conf" ]; then
+        awk -F'|' -v u="$label" 'index("," $3 ",", "," u ",") {print u "|pool|" $1}' "$INSTALL_DIR/pools.conf" >> "$state" || return 1
+    fi
+    _move_account_state "$label" archive
+}
+
+_restore_account_state() {
+    local label="$1" file tmp state="$INSTALL_DIR/secrets_archive_state.conf"
+    [ -s "$state" ] || return 0
+    grep -q "^${label}|" "$state" || return 0
+    mkdir -p "$STATS_DIR" || return 1
+    _move_account_state "$label" restore || return 1
+    for file in "$_TAGS_FILE" "$_QUOTA_RESET_FILE" "$_QUOTA_RESET_LOG" "$_AUTO_ROTATE_LOG" "$STATS_DIR/user_traffic" "$STATS_DIR/.quota_disabled"; do
+        awk -F'|' -v u="$label" -v f="${file##*/}" '
+            (":" $1)==(":" u) && $2==f && (":" $3)==(":" u) {
+                print substr($0,length($1)+length($2)+3)
+            }' "$state" >> "$file" && chmod 600 "$file" || return 1
+    done
+    tmp=$(_mktemp "$INSTALL_DIR") || return 1
+    awk -F'|' -v u="$label" '(":" $1)!=(":" u)' "$state" > "$tmp" && mv "$tmp" "$state" ||
+        { rm -f "$tmp"; return 1; }
+}
+
 _move_account_state() {
     local removed="${1:-}" dest file tmp changes=""
     if [ -n "$removed" ]; then
@@ -3787,6 +3848,49 @@ _move_account_state() {
             return 1
         fi
     done
+    # Pool membership is a CSV column. The voucher owner is column 9.
+    # Tombstones distinguish explicitly removed accounts from legacy failures.
+    local kind op="${2:-change}" pools=""
+    if [ "$op" = restore ]; then
+        pools=$(awk -F'|' -v u="$removed" '(":" $1)==(":" u) && $2=="pool" {print $3}' "$INSTALL_DIR/secrets_archive_state.conf") || return 1
+    fi
+    for file in "$INSTALL_DIR/pools.conf" "$VOUCHERS_FILE"; do
+        [ -s "$file" ] || continue
+        kind=pool
+        [ "$file" != "$VOUCHERS_FILE" ] || kind=voucher
+        tmp=$(_mktemp "$INSTALL_DIR") || return 1
+        awk -F'|' -v map="$changes" -v kind="$kind" -v op="$op" -v u="$removed" -v pools="$pools" '
+            BEGIN {
+                OFS="|"; n=split(map,rows,"\n")
+                for(i=1;i<=n;i++) {
+                    if(!length(rows[i])) continue
+                    split(rows[i],pair,"[|]"); rename[":" pair[1]]=pair[2]
+                }
+                n=split(pools,rows,"\n")
+                for(i=1;i<=n;i++) restore[":" rows[i]]=1
+            }
+            /^#/ {print; next}
+            kind=="voucher" {
+                key=":" $9
+                if ($7=="REDEEMED" && op=="restore" && $9==("@archive:" u)) $9=u
+                else if ($7=="REDEEMED" && key in rename) {
+                    if(length(rename[key])) $9=rename[key]
+                    else $9=(op=="archive" ? "@archive:" : "@removed:") $9
+                }
+                print; next
+            }
+            {
+                n=split($3,m,","); members=""
+                for(i=1;i<=n;i++) {
+                    key=":" m[i]
+                    value=(key in rename ? rename[key] : m[i])
+                    if(length(value)) members=members (length(members)?",":"") value
+                }
+                if((":" $1) in restore) members=members (length(members)?",":"") u
+                $3=members; print
+            }
+        ' "$file" > "$tmp" && mv "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+    done
     if [ -d "$STATS_DIR" ]; then
         tmp=$(_mktemp "$STATS_DIR") || return 1
         echo flush > "$tmp" && mv "$tmp" "$STATS_DIR/.traffic_reset_pending" ||
@@ -3802,13 +3906,14 @@ _secret_change_locked() {
     # the new label with the old counters, even during a failed reload.
     local -a account_files=()
     case "$action" in
-        _secret_rename*_locked|_secret_remove*_locked|_secret_purge_disabled_locked)
+        _secret_rename*_locked|_secret_remove*_locked|_secret_purge_disabled_locked|_secret_archive_locked|_secret_unarchive_locked|_monthly_reset_locked)
             if [ "${_traffic_lock_held:-}" != true ]; then
                 _traffic_locked _secret_change_locked "$action" "$@"
                 return $?
             fi
-            account_files=("$_TAGS_FILE" "$_QUOTA_RESET_FILE" "$_QUOTA_RESET_LOG"
-                "$STATS_DIR/user_traffic" "$STATS_DIR/user_traffic_snapshot" "$STATS_DIR/.quota_alerts_sent")
+            account_files=("$_TAGS_FILE" "$_QUOTA_RESET_FILE" "$_QUOTA_RESET_LOG" "$_AUTO_ROTATE_LOG"
+                "$STATS_DIR/user_traffic" "$STATS_DIR/user_traffic_snapshot" "$STATS_DIR/.quota_alerts_sent"
+                "$STATS_DIR/global_user_snapshot" "$STATS_DIR/.quota_disabled")
             ;;
     esac
     load_secrets || return 1
@@ -3816,10 +3921,12 @@ _secret_change_locked() {
     local -a files=("$SECRETS_FILE" "$IP_RATES_FILE" "$INSTALL_DIR/secrets_archive.conf")
     if [ "${#account_files[@]}" -gt 0 ]; then
         files+=("${account_files[@]}" "$STATS_DIR/.traffic_reset_pending")
+        files+=("$INSTALL_DIR/pools.conf" "$VOUCHERS_FILE" "$INSTALL_DIR/secrets_archive_state.conf")
     fi
     case "$action" in
         _voucher_redeem_locked) files+=("$VOUCHERS_FILE") ;;
         _provision_locked) files+=("$_QUOTA_RESET_FILE" "$_QUOTA_RESET_LOG") ;;
+        _secret_toggle_locked|_secret_reenable_locked) files+=("$STATS_DIR/.quota_disabled") ;;
     esac
     _snapshot_files "$snapshot" "${files[@]}" || { rm -rf "$snapshot"; return 1; }
     "$action" "$@" || rc=$?
@@ -4691,6 +4798,7 @@ _secret_archive_locked() {
     SECRETS_ENABLED=("${_ne[@]}"); SECRETS_MAX_CONNS=("${_nmc[@]}"); SECRETS_MAX_IPS=("${_nmi[@]}")
     SECRETS_QUOTA=("${_nq[@]}"); SECRETS_EXPIRES=("${_nex[@]}"); SECRETS_NOTES=("${_nn[@]}")
     SECRETS_AD_TAGS=("${_nat[@]}")
+    _archive_account_state "$label" || { rm -f "$tmp"; return 1; }
     save_secrets || { rm -f "$tmp"; return 1; }
     mv "$tmp" "$archive_file" || { rm -f "$tmp"; return 1; }
     reload_proxy_config || return 1
@@ -4742,6 +4850,7 @@ _secret_unarchive_locked() {
     # Keep the archive intact if saving the restored key fails.
     local tmp; tmp=$(_mktemp "$INSTALL_DIR") || return 1
     awk -F'|' -v name="$label" '(":" $1)!=(":" name)' "$archive_file" > "$tmp" || { rm -f "$tmp"; return 1; }
+    _restore_account_state "$label" || { rm -f "$tmp"; return 1; }
     save_secrets || { rm -f "$tmp"; return 1; }
     mv "$tmp" "$archive_file" || { rm -f "$tmp"; return 1; }
     reload_proxy_config || return 1
@@ -5038,6 +5147,7 @@ _restore_directories() {
             # Retain totals, but discard baselines from the source engine.
             echo '0|0' > "$snapshot/new/$base/global_traffic_snapshot" || return 1
             : > "$snapshot/new/$base/user_traffic_snapshot" || return 1
+            : > "$snapshot/new/$base/global_user_snapshot" || return 1
             echo flush > "$snapshot/new/$base/.traffic_reset_pending" || return 1
             : > "$snapshot/new/$base/.restore_pending" || return 1
             restoring_traffic=true
@@ -5450,7 +5560,7 @@ secret_logs() {
 
 # ── 服务器 migration: export/import ──
 MIGRATION_FILES=("$SETTINGS_FILE" "$SECRETS_FILE" "$IP_RATES_FILE" "$UPSTREAMS_FILE" "$INSTANCES_FILE" "$_TAGS_FILE" "${INSTALL_DIR}/secrets_archive.conf" "$BANLIST_FILE" "$SPEED_LIMITS_FILE" "$FLEET_FILE" "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE" "${INSTALL_DIR}/pools.conf" "${INSTALL_DIR}/calendar.conf" "${INSTALL_DIR}/webhooks.conf" "${INSTALL_DIR}/geofence.conf" "${INSTALL_DIR}/decoy.conf" "${INSTALL_DIR}/failover.conf" "${INSTALL_DIR}/eco_mode.conf" "$VOUCHERS_FILE" "$ADMINS_FILE")
-MIGRATION_FILES+=("${INSTALL_DIR}/templates.conf" "${INSTALL_DIR}/tunings.conf" "${INSTALL_DIR}/secrets_quota_reset.conf")
+MIGRATION_FILES+=("$INSTALL_DIR/secrets_archive_state.conf" "${INSTALL_DIR}/templates.conf" "${INSTALL_DIR}/tunings.conf" "${INSTALL_DIR}/secrets_quota_reset.conf")
 
 # Publish only a complete file. ln is atomic even across competing exporters.
 _publish_archive() {
@@ -5808,11 +5918,46 @@ _set_quota_reset_day_locked() {
     fi
 }
 
+# Track the reason for a suspension independently of notification deduplication.
+_set_quota_suspension() {
+    local label="$1" reason="$2" file="$STATS_DIR/.quota_disabled" tmp
+    [ -f "$file" ] || [ "$reason" = quota ] || return 0
+    mkdir -p "$STATS_DIR" || return 1
+    tmp=$(_mktemp "$STATS_DIR") || return 1
+    if [ -f "$file" ]; then
+        awk -F'|' -v u="$label" '(":" $1)!=(":" u)' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
+    fi
+    if [ "$reason" = quota ]; then
+        printf '%s|%s\n' "$label" "$3" >> "$tmp" || { rm -f "$tmp"; return 1; }
+    fi
+    mv "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+}
+
+_monthly_reset_locked() {
+    local label="$1" month="$2" idx expiry deadline
+    idx=$(_get_secret_idx "$label")
+    [ "$idx" != -1 ] || return 1
+    secret_reset_traffic "$label" no_reload || return 1
+    if grep -Fqx "$label|${SECRETS_CREATED[$idx]}" "$STATS_DIR/.quota_disabled" 2>/dev/null; then
+        expiry="${SECRETS_EXPIRES[$idx]:-0}"
+        deadline=$(_iso_to_epoch "$expiry")
+        if [ "$expiry" = 0 ] || [ "$deadline" -gt "$(date +%s)" ]; then
+            SECRETS_ENABLED[$idx]=true
+            save_secrets || return 1
+        fi
+        _set_quota_suspension "$label" clear || return 1
+    fi
+    # The outer transaction holds both locks and rolls back this month marker
+    # and all counters if applying the configuration fails.
+    printf '%s|%s\n' "$label" "$month" >> "$_QUOTA_RESET_LOG" || return 1
+    _apply_traffic_reset
+}
+
 # Check quota resets (called from bot loop)
 secret_check_quota_resets() { ipqos_locked _check_quota_resets_locked; }
 
 _check_quota_resets_locked() {
-    local label day
+    local label day rc=0
     [ -f "$_QUOTA_RESET_FILE" ] || return 0
     local today_day today_month last_day
     today_day=$(date +%d | sed 's/^0//')
@@ -5835,11 +5980,14 @@ _check_quota_resets_locked() {
         # Already reset this month?
         awk -v l="$label" -v m="$today_month" -F'|' '(":" $1)==(":" l) && $2 == m {found=1} END {exit !found}' "$_QUOTA_RESET_LOG" 2>/dev/null && continue
         # Reset
-        if secret_reset_traffic "$label" &>/dev/null; then
-            echo "${label}|${today_month}" >> "$_QUOTA_RESET_LOG" || return 1
+        if _secret_change_locked _monthly_reset_locked "$label" "$today_month"; then
             log_info "已重置 '${label}' 的月度配额"
+        else
+            log_warn "'$label' 的月度重置失败，已尝试回滚"
+            rc=1
         fi
     done < "$_QUOTA_RESET_FILE"
+    return "$rc"
 }
 
 # ── Auto-rotate policy ──
@@ -5863,7 +6011,7 @@ secret_check_auto_rotate() {
         [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
         local label="${SECRETS_LABELS[$i]}"
         # Check last auto-rotate time (if any) or use creation time
-        local last; last=$(awk -F'|' -v u="$label" '$1==u{print $2; exit}' "$_AUTO_ROTATE_LOG")
+        local last; last=$(awk -F'|' -v u="$label" '(":" $1)==(":" u){print $2; exit}' "$_AUTO_ROTATE_LOG")
         [ -z "$last" ] && last="${SECRETS_CREATED[$i]}"
         [[ "$last" =~ ^[0-9]+$ ]] || continue
         local age=$((now - last))
@@ -6410,13 +6558,13 @@ _mtproxymax_completion() {
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "issue status clear" -- "${cur}") )
             ;;
         backup-cloud)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "toggle push status off" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "toggle telegram rclone s3 push status off" -- "${cur}") )
             ;;
         instance)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "add remove list status sync" -- "${cur}") )
             ;;
         voucher)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "generate list redeem revoke purge" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "create list redeem revoke repair" -- "${cur}") )
             ;;
         quota-mode)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "manager engine status" -- "${cur}") )
@@ -7079,9 +7227,6 @@ run_cover_watchdog() {
             echo -e "  ${DIM}正在测试域名池的实时延迟...${NC}"
             echo ""
             local pool_str="${PROXY_DOMAIN:-}"
-            if [ -n "${PROXY_TLS_DOMAINS:-}" ]; then
-                pool_str="${pool_str},${PROXY_TLS_DOMAINS}"
-            fi
             # Deduplicate and split by comma
             local -a domains=()
             IFS=',' read -ra _parts <<< "$pool_str" || true
@@ -7115,11 +7260,8 @@ run_cover_watchdog() {
             primary="${primary// /}"
             # Test primary domain
             if ! curl -o /dev/null -s --connect-timeout 4 "https://${primary}:443" 2>/dev/null; then
-                log_warning "主域名 '${primary}' 未通过监测探测，正在尝试轮换..."
+                log_warn "主域名 '${primary}' 未通过监测探测，正在尝试轮换..."
                 local pool_str="${PROXY_DOMAIN:-}"
-                if [ -n "${PROXY_TLS_DOMAINS:-}" ]; then
-                    pool_str="${pool_str},${PROXY_TLS_DOMAINS}"
-                fi
                 IFS=',' read -ra _candidates <<< "$pool_str" || true
                 for _cand in "${_candidates[@]}"; do
                     _cand="${_cand// /}"
@@ -7164,7 +7306,7 @@ run_lockdown() {
             if is_proxy_running; then reload_proxy_config; fi
             log_success "🚨 紧急锁定已启用：SYN 防护已开启 | 超强隐匿已开启 | MSS 钳制已开启"
             if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
-                tg_send "🚨 *紧急锁定已启用*\n\n服务器已进入最高防御状态。\n• 内核 SYN 防护：启用\n• 隐身预设：最高\n• MSS 钳制：启用"
+                telegram_send_message "🚨 *紧急锁定已启用*\n\n服务器已进入最高防御状态。\n• 内核 SYN 防护：启用\n• 隐身预设：最高\n• MSS 钳制：启用" || log_warn "Telegram 通知发送失败"
             fi
             ;;
         off|disable)
@@ -7456,7 +7598,7 @@ The following user secrets are expiring soon:
         fi
     done
     if [ "$count" -gt 0 ]; then
-        tg_send "$msg"
+        telegram_send_message "$msg" || return 1
         log_success "已通过 Telegram 发送 ${count} 个密钥的到期提醒。"
     else
         log_info "没有将在 3 天内到期的密钥。"
@@ -7514,12 +7656,12 @@ run_broadcast() {
         return 1
     fi
     local formatted="📢 *System Announcement*\n\n${msg}"
-    tg_send "$formatted"
+    telegram_send_message "$formatted" || return 1
     local count=1
     if [ -s "${INSTALL_DIR}/bot_users.txt" ]; then
         while read -r uid; do
             [ -z "$uid" ] || [ "$uid" = "$TELEGRAM_CHAT_ID" ] && continue
-            tg_send_to "$uid" "$formatted"
+            telegram_send_message "$formatted" "$uid" || { log_warn "广播发送失败"; continue; }
             count=$((count + 1))
         done < "${INSTALL_DIR}/bot_users.txt"
     fi
@@ -7817,7 +7959,7 @@ run_top() {
         if command -v tput >/dev/null 2>&1; then tput clear 2>/dev/null || printf "\033c"; else printf "\033c"; fi
         load_settings
         load_secrets
-        
+        _load_all_cumulative_user_stats || return 1
         local up_str; up_str=$(uptime -p 2>/dev/null || uptime 2>/dev/null | awk -F', ' '{print $1}' || awk '{print int($1/3600)"h "int(($1%3600)/60)"m"}' /proc/uptime 2>/dev/null || echo "unknown")
         local load_str; load_str=$(uptime 2>/dev/null | awk -F'load average:' '{print $2}' | awk '{print $1,$2,$3}' 2>/dev/null || awk '{print $1,$2,$3}' /proc/loadavg 2>/dev/null || echo "0.00 0.00 0.00")
         local mem_str; mem_str=$(free -m 2>/dev/null | awk '/^Mem:/ {printf "%dMB / %dMB (%.0f%%)", $3, $2, $3/$2*100}' || awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {if(t>0) printf "%dMB / %dMB (%.0f%%)", (t-a)/1024, t/1024, (t-a)/t*100}' /proc/meminfo 2>/dev/null || echo "unknown")
@@ -7840,15 +7982,8 @@ run_top() {
                 local st="${GREEN}运行中${NC}"
                 [ "${SECRETS_ENABLED[$i]}" = "false" ] && st="${RED}已禁用${NC}"
                 
-                local conns=0 bytes_used=0
-                if [ -f "$USERS_JSON_FILE" ]; then
-                    conns=$(awk -v l="$label" '$0 ~ "\"" l "\":" {getline; if($0 ~ "connections") {gsub(/[^0-9]/, "", $0); print $0; exit}}' "$USERS_JSON_FILE" 2>/dev/null || echo 0)
-                    [ -z "$conns" ] && conns=0
-                fi
-                if [ -f "$STATUS_JSON_FILE" ]; then
-                    bytes_used=$(awk -v l="$label" '$0 ~ "\"" l "\":" {getline; getline; if($0 ~ "bytes_used") {gsub(/[^0-9]/, "", $0); print $0; exit}}' "$STATUS_JSON_FILE" 2>/dev/null || echo 0)
-                    [ -z "$bytes_used" ] && bytes_used=0
-                fi
+                local conns="${_batch_cum_conns[$label]:-0}"
+                local bytes_used=$(( ${_batch_cum_in[$label]:-0} + ${_batch_cum_out[$label]:-0} ))
                 
                 local used_fmt; used_fmt=$(format_bytes "$bytes_used")
                 local quota="${SECRETS_QUOTA[$i]:-0}"
@@ -7876,7 +8011,8 @@ run_top() {
 run_tag() {
     local i
     local label="${1:-}"
-    local tag_str="${2:-}"
+    shift 2>/dev/null || true
+    local tag_str="$*"
     if [ -z "$label" ]; then
         echo -e "\n  ── 🏷️  ${BOLD}用户标签与元数据备注${NC} ──\n"
         load_secrets
@@ -7885,19 +8021,20 @@ run_tag() {
             echo -e "  ${DIM}未找到用户密钥。${NC}\n"
             return 0
         fi
-        printf "  %-20s %-18s %-35s\n" "LABEL" "STATUS" "TAGS / NOTES"
+        printf "  %-20s %-18s %-35s\n" "LABEL" "STATUS" "NOTES"
         echo "  ─────────────────────────────────────────────────────────────────"
         for ((i=0; i<count; i++)); do
             local st="${GREEN}运行中${NC}"
             [ "${SECRETS_ENABLED[$i]}" = "false" ] && st="${RED}已禁用${NC}"
             printf "  %-20s %-20b %-35s\n" "${SECRETS_LABELS[$i]}" "$st" "${SECRETS_NOTES[$i]:-${DIM}none${NC}}"
         done
-        echo -e "\n  ${DIM}用法： mtproxymax tag <label> <tag/note text>${NC}"
+        echo -e "\n  ${DIM}用法： mtproxymax tag <label> <note text>${NC}"
         echo -e "  ${DIM}       mtproxymax tag <label> clear${NC}\n"
         return 0
     fi
+    load_secrets || return 1
     if [ "$tag_str" = "clear" ] || [ "$tag_str" = "remove" ]; then
-        secret_edit_note "$label" ""
+        secret_edit_note "$label" "-"
     else
         secret_edit_note "$label" "$tag_str"
     fi
@@ -7961,7 +8098,7 @@ run_export_report() {
     local outfile="${2:-}"
     load_settings
     load_secrets
-    
+    _load_all_cumulative_user_stats || return 1
     local date_str; date_str=$(date +%Y%m%d_%H%M%S)
     [ -z "$outfile" ] && outfile="$(get_export_dir)/mtproxymax_report_${date_str}.${format}"
     mkdir -p "$(dirname "$outfile")" 2>/dev/null || true
@@ -7973,11 +8110,7 @@ run_export_report() {
             for ((i=0; i<count; i++)); do
                 local label="${SECRETS_LABELS[$i]}"
                 local st="已启用"; [ "${SECRETS_ENABLED[$i]}" = "false" ] && st="已禁用"
-                local bytes_used=0
-                if [ -f "$STATUS_JSON_FILE" ]; then
-                    bytes_used=$(awk -v l="$label" '$0 ~ "\"" l "\":" {getline; getline; if($0 ~ "bytes_used") {gsub(/[^0-9]/, "", $0); print $0; exit}}' "$STATUS_JSON_FILE" 2>/dev/null || echo 0)
-                    [ -z "$bytes_used" ] && bytes_used=0
-                fi
+                local bytes_used=$(( ${_batch_cum_in[$label]:-0} + ${_batch_cum_out[$label]:-0} ))
                 echo "${label},${SECRETS_KEYS[$i]},${st},${SECRETS_CREATED[$i]},${SECRETS_MAX_CONNS[$i]:-0},${SECRETS_QUOTA[$i]:-0},${bytes_used},\"${SECRETS_NOTES[$i]:-}\"" >> "$outfile"
             done
             chmod 600 "$outfile" 2>/dev/null || true
@@ -8011,11 +8144,7 @@ EOF
                 local label="${SECRETS_LABELS[$i]}"
                 local st="<span class='status-active'>已启用</span>"; [ "${SECRETS_ENABLED[$i]}" = "false" ] && st="<span class='status-disabled'>已禁用</span>"
                 local quota="${SECRETS_QUOTA[$i]:-0}"; [ "$quota" -eq 0 ] && quota="Unmetered" || quota=$(format_bytes "$quota")
-                local bytes_used=0
-                if [ -f "$STATUS_JSON_FILE" ]; then
-                    bytes_used=$(awk -v l="$label" '$0 ~ "\"" l "\":" {getline; getline; if($0 ~ "bytes_used") {gsub(/[^0-9]/, "", $0); print $0; exit}}' "$STATUS_JSON_FILE" 2>/dev/null || echo 0)
-                    [ -z "$bytes_used" ] && bytes_used=0
-                fi
+                local bytes_used=$(( ${_batch_cum_in[$label]:-0} + ${_batch_cum_out[$label]:-0} ))
                 local used_fmt; used_fmt=$(format_bytes "$bytes_used")
                 echo "<tr><td><strong>${label}</strong></td><td>${st}</td><td>${quota}</td><td>${used_fmt}</td><td>${SECRETS_NOTES[$i]:-}</td></tr>" >> "$outfile"
             done
@@ -8170,12 +8299,84 @@ run_guest() {
     log_success "一次性链接 '${guest_label}' 已成功创建！"
 }
 
-run_pool() {
-    local -a mem_arr=() nm_arr=()
-    local p_name p_limit p_members p_notes _pn _pl _pm _pno mem nm f e
+_pool_bytes() {
+    local member sum=0
+    local -a members
+    local -A counted=()
+    IFS=',' read -ra members <<< "$1"
+    for member in "${members[@]}"; do
+        [[ "$member" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || continue
+        [ -z "${counted[$member]:-}" ] || continue
+        counted[$member]=1
+        sum=$((sum + ${_batch_cum_in[$member]:-0} + ${_batch_cum_out[$member]:-0}))
+    done
+    echo "$sum"
+}
+
+_quota_notice() {
+    webhook_send "$1" || true
+    if [ "${TELEGRAM_ENABLED:-false}" = true ] && [ "${TELEGRAM_ALERTS_ENABLED:-true}" = true ]; then
+        telegram_send_message "$1" || log_warn "配额通知发送失败"
+    fi
+}
+
+_enforce_quotas_locked() {
+    local i name quota usage pool limit members notes member idx paused
+    local alerts="$STATS_DIR/.quota_alerts_sent" pools="$INSTALL_DIR/pools.conf"
+    local -a labels group
+    [ ! -e "$STATS_DIR/.restore_pending" ] || return 0
+    load_secrets || return 1
+    labels=("${SECRETS_LABELS[@]}")
+    mkdir -p "$STATS_DIR" || return 1
+    _load_all_cumulative_user_stats || return 1
+    for i in "${!labels[@]}"; do
+        name="${labels[$i]}"
+        quota="${SECRETS_QUOTA[$i]:-0}"
+        [ "${SECRETS_ENABLED[$i]}" = true ] && [ "$quota" -gt 0 ] || continue
+        usage=$(( ${_batch_cum_in[$name]:-0} + ${_batch_cum_out[$name]:-0} ))
+        if [ "$usage" -ge "$quota" ]; then
+            if secret_toggle "$name" disable quota; then
+                _quota_notice "🔴 密钥 $(escape_md "$name") 超过个人配额，已自动停用"
+            elif ! grep -Fqx "$name|failed|$quota" "$alerts" 2>/dev/null; then
+                _quota_notice "⚠️ 密钥 $(escape_md "$name") 超过个人配额，自动停用失败"
+                echo "$name|failed|$quota" >> "$alerts" || return 1
+            fi
+        elif [ "$usage" -ge "$((quota - quota / 5))" ] &&
+             ! grep -Fqx "$name|80|$quota" "$alerts" 2>/dev/null; then
+            _quota_notice "⚠️ 密钥 $(escape_md "$name") 已使用至少 80% 配额"
+            echo "$name|80|$quota" >> "$alerts" || return 1
+        fi
+    done
+    [ -s "$pools" ] || return 0
+    while IFS='|' read -r pool limit members notes; do
+        [[ "$limit" =~ ^[0-9]+$ ]] && [ "$limit" -gt 0 ] || continue
+        usage=$(_pool_bytes "$members") || return 1
+        [ "$usage" -ge "$limit" ] || continue
+        IFS=',' read -ra group <<< "$members"
+        paused=0
+        for member in "${group[@]}"; do
+            idx=$(_get_secret_idx "$member")
+            [ "$idx" != -1 ] && [ "${SECRETS_ENABLED[$idx]}" = true ] || continue
+            if secret_toggle "$member" disable; then
+                paused=$((paused+1))
+            else
+                log_warn "配额池 $pool 无法停用 $member"
+            fi
+        done
+        if [ "$paused" -gt 0 ]; then
+            _quota_notice "⚠️ 共享配额池 $(escape_md "$pool") 达到上限，已暂停 $paused 个账户"
+        fi
+    done < "$pools"
+}
+
+run_pool() { ipqos_locked _run_pool_locked "$@"; }
+
+_run_pool_locked() {
+    local -a nm_arr=()
+    local p_name p_limit p_members p_notes _pn _pl _pm _pno nm f e
     local action="${1:-list}"
     local pool_file="${INSTALL_DIR}/pools.conf"
-    touch "$pool_file" 2>/dev/null && chmod 600 "$pool_file" 2>/dev/null || true
+    touch "$pool_file" && chmod 600 "$pool_file" || return 1
     
     case "${action,,}" in
         list|status|"")
@@ -8186,19 +8387,15 @@ run_pool() {
                 echo -e "  ${DIM}       mtproxymax pool add <pool_name> <member_label1,label2>${NC}\n"
                 return 0
             fi
-            load_secrets
+            load_settings || return 1
+            load_secrets || return 1
+            _load_all_cumulative_user_stats || return 1
             printf "  %-16s %-14s %-16s %-25s %-20s\n" "配额池名称" "限额" "合计已用" "成员" "进度"
             echo "  ─────────────────────────────────────────────────────────────────────────────────────────────"
             while IFS='|' read -r p_name p_limit p_members p_notes; do
                 [ -z "$p_name" ] && continue
-                local comb_bytes=0
-                IFS=',' read -ra mem_arr <<< "$p_members"
-                for mem in "${mem_arr[@]}"; do
-                    if [ -f "$STATUS_JSON_FILE" ]; then
-                        local ub; ub=$(awk -v l="$mem" '$0 ~ "\"" l "\":" {getline; getline; if($0 ~ "bytes_used") {gsub(/[^0-9]/, "", $0); print $0; exit}}' "$STATUS_JSON_FILE" 2>/dev/null || echo 0)
-                        comb_bytes=$(( comb_bytes + ${ub:-0} ))
-                    fi
-                done
+                local comb_bytes
+                comb_bytes=$(_pool_bytes "$p_members") || return 1
                 local lim_fmt; [ "$p_limit" -eq 0 ] && lim_fmt="Unmetered" || lim_fmt=$(format_bytes "$p_limit")
                 local comb_fmt; comb_fmt=$(format_bytes "$comb_bytes")
                 
@@ -8222,38 +8419,46 @@ run_pool() {
             local p_name="$2" p_limit_str="${3:-0}" p_notes="${4:-}"
             [ -z "$p_name" ] && { log_error "用法： mtproxymax pool create <pool_name> <limit_mb/gb>"; return 1; }
             local p_limit=0
-            [ "$p_limit_str" != "0" ] && p_limit=$(parse_human_bytes "$p_limit_str")
-            awk -v p="$p_name" -F'|' '$1 != p' "$pool_file" > "${pool_file}.tmp" 2>/dev/null || true
-            echo "${p_name}|${p_limit}||${p_notes}" >> "${pool_file}.tmp"
-            mv "${pool_file}.tmp" "$pool_file" && chmod 600 "$pool_file"
+            [[ "$p_name" != *['|'$'\r\n']* && "$p_notes" != *['|'$'\r\n']* ]] || return 1
+            p_limit=$(parse_human_bytes "$p_limit_str") || { log_error "配额格式无效"; return 1; }
+            if awk -v p="$p_name" -F'|' '(":" $1) == (":" p) {found=1} END {exit !found}' "$pool_file"; then
+                log_error "配额池 $p_name 已存在"
+                return 1
+            fi
+            cat "$pool_file" > "${pool_file}.tmp" || return 1
+            echo "${p_name}|${p_limit}||${p_notes}" >> "${pool_file}.tmp" || return 1
+            mv "${pool_file}.tmp" "$pool_file" && chmod 600 "$pool_file" || return 1
             log_success "共享配额池 '${p_name}' 已创建（限额：$(format_bytes "$p_limit")）。"
             ;;
         add|attach)
             check_root
             local p_name="$2" new_mems="$3"
             [ -z "$p_name" ] || [ -z "$new_mems" ] && { log_error "用法： mtproxymax pool add <pool_name> <label1,label2>"; return 1; }
-            if ! awk -v p="$p_name" -F'|' '$1 == p {found=1} END {exit !found}' "$pool_file" 2>/dev/null; then
+            if ! awk -v p="$p_name" -F'|' '(":" $1) == (":" p) {found=1} END {exit !found}' "$pool_file" 2>/dev/null; then
                 log_error "Pool '${p_name}' 未找到."
                 return 1
             fi
-            local line; line=$(awk -v p="$p_name" -F'|' '$1 == p {print $0; exit}' "$pool_file")
+            local line; line=$(awk -v p="$p_name" -F'|' '(":" $1) == (":" p) {print $0; exit}' "$pool_file")
             IFS='|' read -r _pn _pl _pm _pno <<< "$line"
             local upd_mems="${_pm}"
+            load_secrets || return 1
             IFS=',' read -ra nm_arr <<< "$new_mems"
             for nm in "${nm_arr[@]}"; do
+                [[ "$nm" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] && [ "$(_get_secret_idx "$nm")" != -1 ] ||
+                    { log_error "无效的配额池成员 $nm"; return 1; }
                 [[ ",${upd_mems}," != *",${nm},"* ]] && upd_mems="${upd_mems:+$upd_mems,}$nm"
             done
-            awk -v p="$p_name" -F'|' '$1 != p' "$pool_file" > "${pool_file}.tmp" 2>/dev/null || true
-            echo "${_pn}|${_pl}|${upd_mems}|${_pno}" >> "${pool_file}.tmp"
-            mv "${pool_file}.tmp" "$pool_file" && chmod 600 "$pool_file"
+            awk -v p="$p_name" -F'|' '(":" $1) != (":" p)' "$pool_file" > "${pool_file}.tmp" 2>/dev/null || return 1
+            echo "${_pn}|${_pl}|${upd_mems}|${_pno}" >> "${pool_file}.tmp" || return 1
+            mv "${pool_file}.tmp" "$pool_file" && chmod 600 "$pool_file" || return 1
             log_success "已将成员 '${new_mems}' 添加到配额池 '${p_name}'。"
             ;;
         delete|remove)
             check_root
             local p_name="$2"
             [ -z "$p_name" ] && { log_error "用法： mtproxymax pool delete <pool_name>"; return 1; }
-            awk -v p="$p_name" -F'|' '$1 != p' "$pool_file" > "${pool_file}.tmp" 2>/dev/null || true
-            mv "${pool_file}.tmp" "$pool_file" && chmod 600 "$pool_file"
+            awk -v p="$p_name" -F'|' '(":" $1) != (":" p)' "$pool_file" > "${pool_file}.tmp" 2>/dev/null || return 1
+            mv "${pool_file}.tmp" "$pool_file" && chmod 600 "$pool_file" || return 1
             log_success "Pool '${p_name}' deleted."
             ;;
         *)
@@ -8924,7 +9129,7 @@ run_daily_report() {
             load_cloud_backup_config 2>/dev/null || true
             local cb_brief="已禁用"; [ "${CLOUD_BACKUP_ENABLED:-false}" = "true" ] && cb_brief="有效 (${CLOUD_BACKUP_MODE:-telegram})"
             msg+="☁️ *云备份：* ${cb_brief}"
-            tg_send "$msg"
+            telegram_send_message "$msg" || return 1
             log_success "每日简报已发送到 Telegram"
             ;;
         status|"")
@@ -11674,7 +11879,7 @@ self_update() {
     fi
     # Always regenerate and restart Replication sync service if active
     if [ "${REPLICATION_ENABLED:-}" = "true" ]; then
-        replication_generate_sync_script
+        replication_generate_sync_script || return 1
         if command -v systemctl &>/dev/null && [ -f /etc/systemd/system/mtproxymax-sync.service ]; then
             log_info "正在重启复制同步服务..."
             systemctl restart mtproxymax-sync.service 2>/dev/null || true
@@ -11811,12 +12016,14 @@ _voucher_redeem_locked() {
         return 1
     }
 
-
+    if [ "${3:-}" = repair ] && [ "$status" != REDEEMED ]; then
+        log_error "只能修复已核销的历史记录"
+        return 1
+    fi
     local recovery="false"
     if [ "$status" != "ACTIVE" ]; then
-        # v1.4.1 consumed the voucher before calling secret_add with an invalid
-        # argument list. Let the same account repair that interrupted redemption
-        # when its secret was never created; never transfer it to another label.
+        # Missing users can also mean deletion. Only an explicit local
+        # recovery request may repair an interrupted legacy redemption.
         if [ "$status" = "REDEEMED" ] && { [ -z "$redeemed_by" ] || [ "$redeemed_by" = "-" ]; } &&
            awk -F'|' -v l="$label" -v n="Voucher ${target}" '(":" $1)==(":" l) && $9==n {found=1} END {exit !found}' "$SECRETS_FILE" 2>/dev/null; then
             # Repair vouchers affected by the old dynamic-scope bug. Claiming is
@@ -11841,8 +12048,11 @@ _voucher_redeem_locked() {
                 # can safely rebuild and resend the connection link/QR.
                 log_success "密钥 '${label}' 已使用兑换码 '${target}'"
                 return 0
+            elif [ "${3:-}" = repair ]; then
+                recovery=true
             else
-                recovery="true"
+                log_error "兑换码已核销，原账户不存在"
+                return 1
             fi
         else
             log_error "Voucher '${target}' is already ${status}."
@@ -11997,7 +12207,6 @@ scanner_shield_update() {
 # ── Section 13g: Suite 1 — Real-Time QoS Bandwidth Throttling (speed-limit) ──
 
 load_speed_limits() {
-    [ -f "$SPEED_LIMITS_FILE" ] || return 0
     # Isolate read variables from callers (Bash locals are dynamically scoped).
     local target type down up enabled
     SPEED_LIMIT_TARGETS=()
@@ -12005,6 +12214,7 @@ load_speed_limits() {
     SPEED_LIMIT_DOWN=()
     SPEED_LIMIT_UP=()
     SPEED_LIMIT_ENABLED=()
+    [ -f "$SPEED_LIMITS_FILE" ] || return 0
     while IFS='|' read -r target type down up enabled; do
         [[ "$target" =~ ^# ]] && continue
         [ -z "$target" ] && continue
@@ -12190,16 +12400,9 @@ fleet_collect_slave_metrics() {
     [ -z "$hostname_clean" ] && hostname_clean="node-${RANDOM}"
     local ip_clean; ip_clean=$(curl -s --max-time 3 https://api.ipify.org 2>/dev/null | grep -E '^[0-9a-fA-F.:]+$' | head -1 || true)
     [ -z "$ip_clean" ] && ip_clean="local"
-    local active_users=0 bytes_total=0
-    local _pstats; _pstats=$(get_proxy_stats 2>/dev/null || echo "0 0 0")
-    active_users=$(echo "$_pstats" | awk '{print $3+0}')
-    if [ -f "$TRAFFIC_FILE" ]; then
-        local _ci=0 _co=0
-        IFS='|' read -r _ci _co < "$TRAFFIC_FILE" 2>/dev/null || true
-        bytes_total=$((_ci + _co))
-    else
-        bytes_total=$(echo "$_pstats" | awk '{print $1+$2+0}')
-    fi
+    local active_users=0 bytes_total=0 _ci=0 _co=0
+    read -r _ci _co active_users < <(get_cumulative_proxy_stats) || return 1
+    bytes_total=$((_ci + _co))
     local cpu_load=0
     if [ -f /proc/loadavg ]; then cpu_load=$(awk '{print $1}' /proc/loadavg); fi
     cat <<FLEET_JSON > "${FLEET_DATA_DIR}/node-${hostname_clean}.json"
@@ -12212,9 +12415,10 @@ FLEET_JSON
     if [ "${REPLICATION_ENABLED:-false}" = "true" ] && [ "${#REPL_HOSTS[@]}" -gt 0 ] && [ -n "${REPLICATION_SSH_KEY_PATH:-}" ] && [ -f "${REPLICATION_SSH_KEY_PATH:-}" ]; then
         local k _rhost _rport _ruser _rlbl
         for k in "${!REPL_HOSTS[@]}"; do
+            [ "${REPL_ENABLED[$k]:-true}" = true ] || continue
             _rhost="${REPL_HOSTS[$k]}"
             _rport="${REPL_PORTS[$k]:-22}"
-            _ruser="${REPL_USERS[$k]:-root}"
+            _ruser="${REPLICATION_SSH_USER:-root}"
             _rlbl="${REPL_LABELS[$k]:-slave-$k}"
             [ -z "$_rhost" ] && continue
             local _remote_json
@@ -12346,12 +12550,12 @@ load_cloud_backup_config() {
 }
 
 save_cloud_backup_config() {
-    cat <<CLOUDBACKUP > "$CLOUD_BACKUP_FILE"
-enabled=${CLOUD_BACKUP_ENABLED}
-mode=${CLOUD_BACKUP_MODE}
-target=${CLOUD_BACKUP_TARGET}
-CLOUDBACKUP
-    chmod 600 "$CLOUD_BACKUP_FILE"
+    local tmp
+    [[ "$CLOUD_BACKUP_TARGET" != *[$'\r\n']* ]] || return 1
+    tmp=$(_mktemp "${CLOUD_BACKUP_FILE%/*}") || return 1
+    printf 'enabled=%s\nmode=%s\ntarget=%s\n' \
+        "$CLOUD_BACKUP_ENABLED" "$CLOUD_BACKUP_MODE" "$CLOUD_BACKUP_TARGET" > "$tmp" &&
+        mv "$tmp" "$CLOUD_BACKUP_FILE" || { rm -f "$tmp"; return 1; }
 }
 
 backup_cloud_toggle() {
@@ -12359,19 +12563,25 @@ backup_cloud_toggle() {
     load_cloud_backup_config
     if [ "$1" = "off" ] || [ "$1" = "disable" ]; then
         CLOUD_BACKUP_ENABLED="false"
-        save_cloud_backup_config
+        save_cloud_backup_config || return 1
         log_success "自动云端/Telegram 异地备份已禁用。"
         return 0
     fi
-    [ -z "$target" ] && {
-        load_tg_settings
-        target="${TELEGRAM_CHAT_IDS[0]:-}"
-        [ -z "$target" ] && { log_error "用法： mtproxymax backup-cloud <telegram|rclone> <target_chat_id_or_s3_path>"; return 1; }
-    }
+    case "$mode" in
+        telegram)
+            if [ -z "$target" ]; then
+                load_settings || return 1
+                target="${TELEGRAM_CHAT_ID:-}"
+            fi
+            [[ "$target" =~ ^-?[0-9]+$ ]] || { log_error "请指定 Telegram 聊天 ID"; return 1; }
+            ;;
+        rclone|s3) [ -n "$target" ] || { log_error "请指定备份目标路径"; return 1; } ;;
+        *) log_error "不支持的备份方式"; return 1 ;;
+    esac
     CLOUD_BACKUP_ENABLED="true"
     CLOUD_BACKUP_MODE="$mode"
     CLOUD_BACKUP_TARGET="$target"
-    save_cloud_backup_config
+    save_cloud_backup_config || return 1
     log_success "云端/Telegram 异地备份已启用（${mode} → ${target}）。"
 }
 
@@ -12386,9 +12596,9 @@ backup_cloud_push() {
 
     log_info "正在通过 ${CLOUD_BACKUP_MODE} 上传备份归档 ${latest_tar}..."
     if [ "$CLOUD_BACKUP_MODE" = "telegram" ]; then
-        load_tg_settings
+        load_settings || return 1
         local token="${TELEGRAM_BOT_TOKEN:-}"
-        local chat="${CLOUD_BACKUP_TARGET:-${TELEGRAM_CHAT_IDS[0]:-}}"
+        local chat="${CLOUD_BACKUP_TARGET:-${TELEGRAM_CHAT_ID:-}}"
         if [ -n "$token" ] && [ -n "$chat" ]; then
             local fsize
             fsize=$(stat -c%s "$latest_tar" 2>/dev/null || stat -f%z "$latest_tar" 2>/dev/null || echo 0)
@@ -12397,7 +12607,7 @@ backup_cloud_push() {
                 return 1
             fi
             local caption="☁️ <b>MTProxyMax 每日备份（${VERSION}）</b>%0A🖥 主机：$(hostname 2>/dev/null || echo 未知)%0A📅 日期：$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-            if curl -s --max-time 120 -F "chat_id=${chat}" -F "document=@${latest_tar}" -F "caption=${caption}" -F "parse_mode=HTML" "https://api.telegram.org/bot${token}/sendDocument" | grep -c '"ok":true' >/dev/null; then
+            if curl -s --max-time 120 -F "chat_id=${chat}" -F "document=@${latest_tar}" -F "caption=${caption}" -F "parse_mode=HTML" -K <(printf 'url = "https://api.telegram.org/bot%s/sendDocument"\n' "$token") | grep -c '"ok":true' >/dev/null; then
                 log_success "备份压缩包已成功上传到 Telegram 管理员聊天（${chat}）！"
                 return 0
             else
@@ -12442,11 +12652,22 @@ backup_cloud_status() {
 
 # ── Section 14: Telegram Integration ────────────────────────
 
+_check_tg_role() {
+    local cid="$1"
+    [[ "$cid" =~ ^-?[0-9]+$ ]] || { echo none; return; }
+    [ "$cid" = "${TELEGRAM_CHAT_ID:-}" ] && { echo "superadmin"; return; }
+    local r="" _c _role
+    [ -f "${INSTALL_DIR}/admins.conf" ] && while IFS='|' read -r _c _role _ || [ -n "$_c" ]; do
+        if [ "$_c" = "$cid" ]; then r="$_role"; break; fi
+    done < "${INSTALL_DIR}/admins.conf"
+    echo "${r:-none}"
+}
+
 telegram_send_message() {
     local msg
     msg=$(printf '%b' "$1")   # expand literal \n to real newlines
     local token="${TELEGRAM_BOT_TOKEN}"
-    local chat_id="${TELEGRAM_CHAT_ID}"
+    local chat_id="${2:-${TELEGRAM_CHAT_ID:-}}"
 
     { [ -z "$token" ] || [ -z "$chat_id" ]; } && return 1
 
@@ -12976,6 +13197,8 @@ telegram_generate_service_script() (
 
 TELEGRAM_SCRIPT
     printf 'INSTALL_DIR=%q\nVERSION=%q\n' "$INSTALL_DIR" "$VERSION" >> "$script_path" || return 1
+    printf 'SSL_CONF_FILE=%q\nCLOUD_BACKUP_FILE=%q\nSPEED_LIMITS_FILE=%q\n' \
+        "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE" "$SPEED_LIMITS_FILE" >> "$script_path" || return 1
     cat >> "$script_path" << 'TELEGRAM_SCRIPT' || return 1
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
 SECRETS_FILE="${INSTALL_DIR}/secrets.conf"
@@ -12986,65 +13209,19 @@ PID_FILE="${INSTALL_DIR}/mtproxymax-telegram.pid"
 # manager script, so helpers used by Telegram command handlers must be defined
 # here as well.
 TELEGRAM_SCRIPT
-    declare -f _normalize_byte_metrics _valid_byte_metrics _complete_byte_metrics validate_happy_hours_win check_in_happy_hours _quota_paused _traffic_metrics _traffic_locked _persist_traffic _publish_traffic >> "$script_path" || return 1
+    # Share implementations without requiring the installed manager at runtime.
+    # Normalize Bash's "name ()" output for consumers that extract functions.
+    declare -f _normalize_byte_metrics _valid_byte_metrics _complete_byte_metrics \
+        validate_happy_hours_win check_in_happy_hours _quota_paused _traffic_metrics \
+        _global_sample _traffic_locked _persist_traffic _publish_traffic \
+        _lock_fd _flock_supports_wait _iso_to_epoch _qr_png domain_to_hex \
+        format_bytes format_human_bytes format_duration is_proxy_running \
+        get_container_uptime get_active_connections _check_tg_role webhook_send \
+        load_speed_limits load_ssl_config load_cloud_backup_config |
+        sed -E 's/^([a-zA-Z_][a-zA-Z0-9_]*) \(\)/\1()/' >> "$script_path" || return 1
     cat >> "$script_path" << 'TELEGRAM_SCRIPT' || return 1
-format_bytes() {
-    local bytes="${1:-0}"
-    [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
-    if [ "$bytes" -ge 1099511627776 ]; then
-        awk -v b="$bytes" 'BEGIN {printf "%.2f TB", b/1099511627776}'
-    elif [ "$bytes" -ge 1073741824 ]; then
-        awk -v b="$bytes" 'BEGIN {printf "%.2f GB", b/1073741824}'
-    elif [ "$bytes" -ge 1048576 ]; then
-        awk -v b="$bytes" 'BEGIN {printf "%.2f MB", b/1048576}'
-    elif [ "$bytes" -ge 1024 ]; then
-        awk -v b="$bytes" 'BEGIN {printf "%.2f KB", b/1024}'
-    else
-        printf '%s B' "$bytes"
-    fi
-}
-
-format_human_bytes() {
-    format_bytes "$1"
-}
-
-format_duration() {
-    local seconds="${1:-0}"
-    [[ "$seconds" =~ ^[0-9]+$ ]] || seconds=0
-    local days=$((seconds / 86400))
-    local hours=$(((seconds % 86400) / 3600))
-    local minutes=$(((seconds % 3600) / 60))
-    if [ "$days" -gt 0 ]; then
-        printf '%dd %dh %dm' "$days" "$hours" "$minutes"
-    elif [ "$hours" -gt 0 ]; then
-        printf '%dh %dm' "$hours" "$minutes"
-    else
-        printf '%dm' "$minutes"
-    fi
-}
-
-is_proxy_running() {
-    local _state
-    _state=$(docker inspect -f '{{.State.Running}}' mtproxymax 2>/dev/null)
-    if [ "$_state" = "true" ]; then
-        return 0
-    elif [ "$_state" = "false" ]; then
-        return 1
-    fi
-    sleep 0.5 2>/dev/null || sleep 1
-    _state=$(docker inspect -f '{{.State.Running}}' mtproxymax 2>/dev/null)
-    [ "$_state" = "true" ]
-}
-
-get_container_uptime() {
-    get_uptime
-}
-
-get_active_connections() {
-    local _in _out _connections
-    read -r _in _out _connections <<< "$(get_stats)"
-    printf '%s\n' "${_connections:-0}"
-}
+get_proxy_uptime() { get_uptime "$@"; }
+get_proxy_stats() { get_stats "$@"; }
 
 # Load settings (inline minimal version)
 load_tg_settings() {
@@ -13103,7 +13280,7 @@ tg_send() {
         --data-urlencode "chat_id=${target_cid}" \
         --data-urlencode "text=${msg}" \
         --data-urlencode "parse_mode=Markdown" >/dev/null 2>&1
-    webhook_send "$1" 2>/dev/null || true
+    return 0
 }
 
 tg_send_to() {
@@ -13225,25 +13402,6 @@ tg_prompt() {
 # The same reasoning applies to the QR image embedded in the exported HTML
 # sheets, which were built from the same kind of URL.
 
-# Render a QR to a PNG on this host. Non-zero when no renderer is available, in
-# which case the caller must NOT fall back to a remote one.
-_qr_png() {
-    local data="$1" out="$2"
-    [ -n "$data" ] && [ -n "$out" ] || return 1
-    if command -v qrencode &>/dev/null; then
-        qrencode -o "$out" -s 6 -m 2 "$data" 2>/dev/null && [ -s "$out" ] && return 0
-    fi
-    if _tg_have_python && python3 -c 'import qrcode' &>/dev/null; then
-        python3 - "$data" "$out" <<'PYQ' 2>/dev/null && [ -s "$out" ] && return 0
-import sys
-import qrcode
-qrcode.make(sys.argv[1]).save(sys.argv[2])
-PYQ
-    fi
-    rm -f "$out" 2>/dev/null
-    return 1
-}
-
 # Upload a local file as a photo. The token travels in a curl config rather than
 # argv so it never appears in `ps`; -F is required because the image is a file,
 # not a URL the API can fetch itself.
@@ -13314,9 +13472,7 @@ _esc() { local t="$1"; t="${t//_/\\_}"; t="${t//\*/\\*}"; t="${t//\`/\\\`}"; ech
 # The daemon is emitted from a QUOTED heredoc, so it inherits nothing from the
 # manager — no _mktemp, no log_*. Everything here is self-contained.
 #
-# tg_send()/tg_send_to() are deliberately left untouched: they have ~40 call
-# sites and tg_send also fires webhook_send, so the reply_markup-capable
-# variants below are additive rather than a signature change.
+# Only operational events go to webhooks. Chat replies may contain private links.
 
 # Single curl chokepoint for Bot API methods. Fields travel as urlencoded form
 # values — reply_markup is just a JSON string in one of them — which needs no
@@ -13404,15 +13560,11 @@ _tg_send_pieces() {
     printf '%s' "$_last_out"
 }
 
-# message_id of the last send, or empty.
-_tg_msg_id() { printf '%s' "$1" | grep -o '"message_id":[0-9]*' | head -1 | grep -o '[0-9]*'; }
-
 tg_send_kb() {
     local _text="$1" _markup="${2:-}"
     local _hdr; _hdr=$(_tg_header)
     local _body; _body=$(printf '%b' "$_text")
     _tg_send_pieces "${TELEGRAM_CHAT_ID}" "$_hdr" "$_body" "$_markup" >/dev/null
-    webhook_send "$_text" 2>/dev/null || true
 }
 
 tg_send_to_kb() {
@@ -13438,15 +13590,6 @@ tg_edit() {
         response=$(_tg_post_method editMessageText "${_args[@]}") || return 1
     fi
     [[ "$response" =~ \"ok\"[[:space:]]*:[[:space:]]*true ]]
-}
-
-# Swap only the keyboard, leaving the body alone. Cheaper than a full edit and
-# it sidesteps "message is not modified" for a pure page flip.
-tg_edit_markup() {
-    local _chat="$1" _mid="$2" _markup="$3"
-    [ -n "$_mid" ] || return 0
-    _tg_post_method editMessageReplyMarkup \
-        "chat_id=${_chat}" "message_id=${_mid}" "reply_markup=${_markup}" >/dev/null
 }
 
 # Acknowledge a callback. The client spins until this arrives, so it must be
@@ -13540,19 +13683,6 @@ get_stats() {
     '
 }
 
-_iso_to_epoch() {
-    local ts="$1"
-    [ -z "$ts" ] && { echo "0"; return; }
-    [[ "$ts" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && ts+="T23:59:59Z"
-    local ts_clean="${ts%%.*}"
-    [[ "$ts" == *Z && "$ts_clean" != *Z ]] && ts_clean="${ts_clean}Z"
-    local epoch
-    epoch=$(date -d "${ts_clean}" +%s 2>/dev/null) && [ "$epoch" -gt 0 ] 2>/dev/null && { echo "$epoch"; return; }
-    local ts_bb="${ts_clean%Z}"
-    epoch=$(TZ=UTC date -D '%Y-%m-%dT%H:%M:%S' -d "${ts_bb}" +%s 2>/dev/null) && [ "$epoch" -gt 0 ] 2>/dev/null && { echo "$epoch"; return; }
-    echo "0"
-}
-
 get_uptime() {
     # Prefer Prometheus uptime metric (always available when engine is running)
     local m; m=$(curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null | _normalize_byte_metrics)
@@ -13567,8 +13697,6 @@ get_uptime() {
     [ "$se" -gt 0 ] 2>/dev/null && echo $(( $(date +%s) - se )) || echo 0
 }
 
-
-domain_to_hex() { printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
 
 # ── Traffic Delta Tracking (matches torware pattern) ────────
 TRAFFIC_FILE="${INSTALL_DIR}/relay_stats/cumulative_traffic"
@@ -13670,39 +13798,7 @@ load_traffic() {
     fi
 }
 
-# Duplicated from the manager script: this heredoc has a quoted delimiter, so it is
-# written out literally and the daemon never sources the manager. Without these two
-# definitions save_traffic() below calls an undefined _lock_fd, gets 127 back, and
-# returns before writing any counters — which is exactly the accounting loss this
-# change set out to fix. Keep identical to _flock_supports_wait/_lock_fd above.
 _FLOCK_WAIT_SUPPORTED=""
-_flock_supports_wait() {
-    if [ -z "$_FLOCK_WAIT_SUPPORTED" ]; then
-        if command -v flock >/dev/null 2>&1 &&
-            (exec 9</dev/null; flock -s -w 0 9) 2>/dev/null; then
-            _FLOCK_WAIT_SUPPORTED="yes"
-        else
-            _FLOCK_WAIT_SUPPORTED="no"
-        fi
-    fi
-    [ "$_FLOCK_WAIT_SUPPORTED" = "yes" ]
-}
-
-# Take an exclusive lock on the already-open file descriptor $1.
-# Returns 0 when the lock is held, non-zero when it could not be taken. A host with no
-# flock at all proceeds unlocked, which is the long-standing behaviour in that case.
-_lock_fd() {
-    local _fd="${1:?file descriptor required}"
-    command -v flock >/dev/null 2>&1 || return 0
-    if _flock_supports_wait; then
-        flock -w 5 "$_fd" 2>/dev/null
-    else
-        # busybox: -w is unavailable, so take the lock without waiting rather than not
-        # locking at all. Losing the 5s grace period is far better than skipping the lock.
-        flock -n "$_fd" 2>/dev/null
-    fi
-}
-
 save_traffic() {
     _traffic_locked _daemon_traffic_locked _save_traffic_locked ||
         { echo "mtproxymax: traffic not saved" >&2; return 1; }
@@ -13730,16 +13826,10 @@ _update_traffic_locked() {
     # Fetch metrics once for both global and per-user stats
     local _metrics
     _metrics=$(_traffic_metrics "${_prev_total_in:-0}" "${_prev_total_out:-0}") || return 1
-    local cur_in cur_out
-    cur_in=$(echo "$_metrics"|awk '/^telemt_user_octets_from_client_total\{/{s+=$NF}END{printf "%.0f",s}')
-    cur_out=$(echo "$_metrics"|awk '/^telemt_user_octets_to_client_total\{/{s+=$NF}END{printf "%.0f",s}')
-    cur_in=${cur_in:-0}; cur_out=${cur_out:-0}
-
-    # Compute deltas (torware pattern: detect container restart by negative delta)
-    local delta_in=$((cur_in - _prev_total_in))
-    local delta_out=$((cur_out - _prev_total_out))
-    [ "$delta_in" -lt 0 ] 2>/dev/null && delta_in=$cur_in
-    [ "$delta_out" -lt 0 ] 2>/dev/null && delta_out=$cur_out
+    local cur_in cur_out delta_in delta_out global_sample
+    local prior_in="$_prev_total_in" prior_out="$_prev_total_out"
+    global_sample=$(_global_sample "$_metrics" "$_prev_total_in" "$_prev_total_out") || return 1
+    read -r cur_in cur_out delta_in delta_out <<< "$global_sample"
     _cum_in=$((_cum_in + delta_in))
     _cum_out=$((_cum_out + delta_out))
     # Accumulate the same corrected delta into the history bucket. Doing it
@@ -13800,7 +13890,17 @@ _update_traffic_locked() {
         _prev_user_out["$label"]=$uo
     done < "$SECRETS_FILE"
 
-    _save_traffic_locked "$1"
+    if ! _save_traffic_locked "$1"; then
+        # Global deltas will be recomputed from disk on retry. Per-user
+        # deltas use the updated in-memory baselines.
+        _cum_in=$((_cum_in - delta_in))
+        _cum_out=$((_cum_out - delta_out))
+        _bucket_in=$((_bucket_in - delta_in))
+        _bucket_out=$((_bucket_out - delta_out))
+        _prev_total_in=$prior_in
+        _prev_total_out=$prior_out
+        return 1
+    fi
 }
 
 
@@ -14023,17 +14123,6 @@ process_commands() {
     fi
 
     _consume_updates "$updates"
-}
-
-_check_tg_role() {
-    local cid="$1"
-    [[ "$cid" =~ ^-?[0-9]+$ ]] || { echo none; return; }
-    [ "$cid" = "${TELEGRAM_CHAT_ID:-}" ] && { echo "superadmin"; return; }
-    local r="" _c _role
-    [ -f "${INSTALL_DIR}/admins.conf" ] && while IFS='|' read -r _c _role _ || [ -n "$_c" ]; do
-        if [ "$_c" = "$cid" ]; then r="$_role"; break; fi
-    done < "${INSTALL_DIR}/admins.conf"
-    echo "${r:-none}"
 }
 
 # Record a security event in the shared audit log. The bot daemon is
@@ -15094,10 +15183,6 @@ _kb_json() { [ -n "$_TG_KB" ] && printf '{"inline_keyboard":[%s]}' "$_TG_KB"; }
 _cb_edit() {
     local text="$1" kb="${2:-}"
     tg_edit "$_CB_CHAT" "$_CB_MID" "$(printf '%b' "$text")" "$kb"
-}
-_cb_edit_markup() {
-    local kb="$1"
-    tg_edit_markup "$_CB_CHAT" "$_CB_MID" "$kb"
 }
 
 _tg_metrics_raw() {
@@ -16879,34 +16964,6 @@ while true; do
         # Periodic tasks: monthly quota reset, auto-rotate, backup autoclean
         "${INSTALL_DIR}/mtproxymax" sweep 7>&- &>/dev/null || true
 
-        # Quota enforcement (auto-disable secrets that exceeded quota)
-        _quota_file="${INSTALL_DIR}/relay_stats/.quota_alerts_sent"
-        [ ! -s "$INSTALL_DIR/relay_stats/.traffic_reset_pending" ] && [ -f "$SECRETS_FILE" ] &&
-        while IFS='|' read -r label secret created enabled _mc _mi _q _ex _notes _adtag || [ -n "$label" ]; do
-            [[ "$label" =~ ^# ]] && continue
-            [ -z "$label" ] || [ "$_q" = "0" ] || [ -z "$_q" ] && continue
-            [ "$enabled" != "true" ] && continue
-            total_bytes=$(( ${_cum_user_in[$label]:-0} + ${_cum_user_out[$label]:-0} ))
-            [ "$total_bytes" -le 0 ] && continue
-            pct=$(( (total_bytes * 100) / _q ))
-            if [ "$pct" -ge 100 ] 2>/dev/null; then
-                if ! grep -q "^${label}|100$" "$_quota_file" 2>/dev/null; then
-                    if "${INSTALL_DIR}/mtproxymax" secret disable "$label" &>/dev/null; then
-                        [ "$TELEGRAM_ENABLED" = "true" ] && tg_send "🔴 *配额已超限——已自动禁用*\n\n密钥 *$(_esc "$label")* 已使用 $(format_bytes $total_bytes) / $(format_bytes $_q)（${pct}%）\n\n重新启用：\`mtproxymax secret reenable $label\`"
-                    else
-                        [ "$TELEGRAM_ENABLED" = "true" ] && tg_send "⚠️ *配额已超限*\n\n密钥 *$(_esc "$label")* 已使用 $(format_bytes $total_bytes) / $(format_bytes $_q)（${pct}%）——这是最后一个启用的密钥，无法自动禁用"
-                        continue
-                    fi
-                    echo "${label}|100" >> "$_quota_file"
-                fi
-            elif [ "$pct" -ge 80 ]; then
-                if ! grep -q "^${label}|80$" "$_quota_file" 2>/dev/null; then
-                    [ "$TELEGRAM_ENABLED" = "true" ] && tg_send "⚠️ *配额预警*\n\n密钥 *$(_esc "$label")* 已使用 $(format_bytes $total_bytes) / $(format_bytes $_q)（${pct}%）"
-                    echo "${label}|80" >> "$_quota_file"
-                fi
-            fi
-        done < "$SECRETS_FILE"
-
         # 密钥 expiry warnings
         if [ "$TELEGRAM_ENABLED" = "true" ] && [ "$TELEGRAM_ALERTS_ENABLED" = "true" ]; then
             _expiry_file="${INSTALL_DIR}/relay_stats/.expiry_alerts_sent"
@@ -16944,6 +17001,7 @@ while true; do
     if [ $((_now - _last_health)) -ge 300 ]; then
         _last_health=$_now
         if [ "$TELEGRAM_ALERTS_ENABLED" = "true" ] && ! is_running && [ ! -f /tmp/.mtproxymax_stopped ]; then
+            webhook_send "MTProxyMax 代理已停止，正在尝试自动重启" || true
             tg_send "🔴 *警报*：代理已停止！正在尝试自动重启..."
             "${INSTALL_DIR}/mtproxymax" start &>/dev/null
             sleep 5
@@ -17338,10 +17396,11 @@ replication_list() {
 }
 
 # Generate the self-contained sync daemon script
-replication_generate_sync_script() {
-    local script_path="${INSTALL_DIR}/mtproxymax-sync.sh"
-
-    cat > "$script_path" << 'SYNC_SCRIPT_EOF'
+replication_generate_sync_script() (
+    local script_path
+    script_path=$(_mktemp "$INSTALL_DIR") || return 1
+    trap 'rm -f -- "$script_path"' EXIT
+    cat > "$script_path" << 'SYNC_SCRIPT_EOF' || return 1
 #!/bin/bash
 # MTProxyMax Replication Sync Script
 # Auto-generated — do not edit manually
@@ -17349,7 +17408,7 @@ replication_generate_sync_script() {
 
 SYNC_SCRIPT_EOF
     printf 'INSTALL_DIR=%q\n' "$INSTALL_DIR" >> "$script_path" || return 1
-    cat >> "$script_path" << 'SYNC_SCRIPT_EOF'
+    cat >> "$script_path" << 'SYNC_SCRIPT_EOF' || return 1
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
 REPLICATION_FILE="${INSTALL_DIR}/replication.conf"
 LOCK_FILE="${INSTALL_DIR}/.mtproxymax-sync.lock"
@@ -17539,13 +17598,14 @@ main() {
 main
 SYNC_SCRIPT_EOF
 
-    chmod 750 "$script_path"
-    log_success "同步脚本已生成：${script_path}"
-}
+    bash -n "$script_path" && chmod 750 "$script_path" &&
+        mv "$script_path" "$INSTALL_DIR/mtproxymax-sync.sh" || return 1
+    log_success "同步脚本已生成：$INSTALL_DIR/mtproxymax-sync.sh"
+)
 
 # Setup systemd service + timer
 setup_replication_service() {
-    replication_generate_sync_script
+    replication_generate_sync_script || return 1
 
     if ! command -v systemctl &>/dev/null; then
     log_warn "未找到 systemd，请手动添加 cron："
@@ -17891,16 +17951,16 @@ replication_sync_now() {
         return 1
     fi
     # Always regenerate sync script to ensure it reflects the current version
-    replication_generate_sync_script
+    replication_generate_sync_script || return 1
     if command -v systemctl &>/dev/null && \
         systemctl is-active mtproxymax-sync.timer &>/dev/null; then
         echo -e "  正在通过 systemd 触发同步..."
-        systemctl start mtproxymax-sync.service
+        systemctl start mtproxymax-sync.service || { log_error "同步服务执行失败"; return 1; }
         echo -e "  ${GREEN}Done.${NC}"
         echo -e "  查看日志：${DIM}mtproxymax replication logs${NC}"
     elif [ -f "${INSTALL_DIR}/mtproxymax-sync.sh" ]; then
         echo -e "  正在直接运行同步脚本..."
-        bash "${INSTALL_DIR}/mtproxymax-sync.sh"
+        bash "${INSTALL_DIR}/mtproxymax-sync.sh" || { log_error "从节点同步失败"; return 1; }
     else
         log_error "未找到同步脚本。请运行：mtproxymax replication setup"
         return 1
@@ -18908,10 +18968,6 @@ show_cli_help() {
     health                  执行健康诊断
 
   抗 DPI 与隐身防护：
-    syn-shield [on|off|status]  切换内核 SYN 防护
-    stealth [ultra|normal|status] 切换隐身防护预设
-    clamp-mss [on|off|status]   切换 TCP MSS 钳制
-    domain-pool <d1,d2>         设置多域名 SNI 池
     dpi-inspect                 运行 DPI 取证分析器
     cover-watchdog [test|auto]  测试或轮换掩护域名
     lockdown [on|off|status]    切换紧急锁定
@@ -18966,7 +19022,7 @@ show_cli_help() {
     export-client [lbl] [fmt] 导出 Clash、Sing-Box、Shadowrocket 和 v2rayN 配置
     export-report [html|csv]  导出独立 HTML 面板和 CSV 表格
     qr-sheet [output.html]    生成可打印的 HTML 兑换卡和二维码网格
-    tag <label> <note|clear>  附加自定义标签和联系信息
+    tag <label> <note|clear>  修改或清除备注，分类标签请使用 secret tag
 
   商业与配额管理套件：
     guest <label> <24h|1gb>   生成自动失效的一次性链接
@@ -19019,6 +19075,7 @@ show_cli_help() {
     voucher list [active|all]      列出兑换码及兑换状态
     voucher revoke <code>          撤销兑换码
     voucher redeem <code> [lbl]    在本机兑换兑换码
+    voucher repair <code> <label>  管理员确认旧版核销中断后补发给原账户
     admin add <chat_id> <role>     添加基于角色的 Telegram 管理员
     admin remove <chat_id>         移除 Telegram 管理员
     admin list                     列出基于角色的 Telegram 管理员
@@ -19286,8 +19343,8 @@ show_status() {
 }
 
 cli_main() {
-    local -a mem_arr=() codes=()
-    local _a i u idx mem p_name p_limit p_members p_notes
+    local -a codes=()
+    local _a i u idx
     local cmd="${1:-}"
     shift 2>/dev/null || true
 
@@ -19461,7 +19518,7 @@ cli_main() {
                     ;;
                 reset-traffic)
                     check_root
-                    [ -z "$1" ] && { log_error "用法： mtproxymax secret reset-traffic <label|all>"; return 1; }
+                    [ -n "${1:-}" ] || { log_error "用法： mtproxymax secret reset-traffic <label>"; return 1; }
                     secret_reset_traffic "$1"
                     ;;
                 note)
@@ -19852,7 +19909,7 @@ cli_main() {
             # Internal periodic maintenance tasks — called by bot loop and/or cron
             load_settings
             load_secrets
-            secret_check_quota_resets 2>/dev/null
+            secret_check_quota_resets || log_warn "部分月度配额重置失败，将在下次维护重试"
             secret_check_auto_rotate 2>/dev/null
             secret_disable_expired >/dev/null 2>&1 || true
             sync_domain_cert_len "false" "true" 2>/dev/null || true
@@ -19913,11 +19970,11 @@ cli_main() {
                                 if [ -n "$_next_up_found" ]; then
                                     upstream_toggle "$_next_up_found" "enable" >/dev/null 2>&1 || true
                                     if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
-            tg_send "🔄 *已触发上游自动故障转移*\n\n上游 *$(_esc "$up_name")* 连续 3 次健康探测失败，已自动禁用。\n\n✅ 流量已切换到健康的备用上游：*$(_esc "$_next_up_found")*。"
+                                        telegram_send_message "🔄 *已触发上游自动故障转移*\n\n上游 *$(escape_md "$up_name")* 连续 3 次健康探测失败，已自动禁用。\n\n✅ 流量已切换到健康的备用上游：*$(escape_md "$_next_up_found")*。" || log_warn "Telegram 通知发送失败"
                                     fi
                                 else
                                     if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
-            tg_send "🔄 *已触发上游自动故障转移*\n\n上游 *$(_esc "$up_name")* 连续 3 次健康探测失败，已自动禁用。\n\n⚠️ 未找到健康的备用上游，流量将通过主机公网 IP 直连。"
+                                        telegram_send_message "🔄 *已触发上游自动故障转移*\n\n上游 *$(escape_md "$up_name")* 连续 3 次健康探测失败，已自动禁用。\n\n⚠️ 未找到健康的备用上游，流量将通过主机公网 IP 直连。" || log_warn "Telegram 通知发送失败"
                                     fi
                                 fi
                             fi
@@ -19935,36 +19992,7 @@ cli_main() {
                     sysctl -w net.core.wmem_max=131072 >/dev/null 2>&1 || true
                 fi
             fi
-            if [ -s "${INSTALL_DIR}/pools.conf" ] && [ -f "$STATUS_JSON_FILE" ]; then
-                while IFS='|' read -r p_name p_limit p_members p_notes; do
-                    [ -z "$p_name" ] || [ "$p_limit" -le 0 ] 2>/dev/null && continue
-                    local comb_bytes=0
-                    IFS=',' read -ra mem_arr <<< "$p_members"
-                    for mem in "${mem_arr[@]}"; do
-                        local ub; ub=$(awk -v l="$mem" '$0 ~ "\"" l "\":" {getline; getline; if($0 ~ "bytes_used") {gsub(/[^0-9]/, "", $0); print $0; exit}}' "$STATUS_JSON_FILE" 2>/dev/null || echo 0)
-                        comb_bytes=$(( comb_bytes + ${ub:-0} ))
-                    done
-                    if [ "$comb_bytes" -ge "$p_limit" ]; then
-                        local any_enabled="false"
-                        for ((idx=0; idx<${#SECRETS_LABELS[@]}; idx++)); do
-                            for mem in "${mem_arr[@]}"; do
-                                if [ "${SECRETS_LABELS[$idx]}" = "$mem" ] && [ "${SECRETS_ENABLED[$idx]}" = "true" ]; then
-                                    any_enabled="true"
-                                    break 2
-                                fi
-                            done
-                        done
-                        if [ "$any_enabled" = "true" ]; then
-                            for mem in "${mem_arr[@]}"; do
-                                secret_toggle "$mem" "disable" >/dev/null 2>&1 || true
-                            done
-                            if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
-            tg_send "⚠️ *共享配额池已超限*\n\n配额池 *$(_esc "$p_name")* 已达到上限（$(format_bytes "$p_limit")），所有成员链接均已暂停。"
-                            fi
-                        fi
-                    fi
-                done < "${INSTALL_DIR}/pools.conf"
-            fi
+            ipqos_locked _enforce_quotas_locked || { log_error "配额检查失败"; return 1; }
             ;;
 
         auto-rotate)
@@ -20469,7 +20497,7 @@ cli_main() {
                     check_root
                     load_settings
                     load_secrets
-                    secret_reset_traffic all "$@"
+                    _traffic_locked _reset_traffic_locked users && _apply_traffic_reset
                     ;;
                 help|--help|-h)
                     echo ""
@@ -20908,7 +20936,12 @@ cli_main() {
                     [ -z "$1" ] && { log_error "用法： mtproxymax voucher redeem <code> [label]"; return 1; }
                     voucher_redeem "$1" "${2:-}"
                     ;;
-                *) log_error "用法： mtproxymax voucher [create|list|revoke|redeem]"; return 1 ;;
+                repair)
+                    check_root
+                    [ -n "${1:-}" ] && [ -n "${2:-}" ] || { log_error "请指定历史兑换码和原账户"; return 1; }
+                    voucher_redeem "$1" "$2" repair
+                    ;;
+                *) log_error "用法： mtproxymax voucher [create|list|revoke|redeem|repair]"; return 1 ;;
             esac
             ;;
 
@@ -20994,6 +21027,7 @@ cli_main() {
 
         fleet)
             check_root
+            load_settings || return 1
             local sub="${1:-status}"
             shift 2>/dev/null || true
             case "$sub" in
@@ -21024,7 +21058,7 @@ cli_main() {
                 telegram|rclone|s3|off|disable) backup_cloud_toggle "$sub" "$@" ;;
                 push|offload) backup_cloud_push ;;
                 status|"") backup_cloud_status ;;
-                *) log_error "用法： mtproxymax backup-cloud [telegram|rclone|push|status|off]"; return 1 ;;
+                *) log_error "用法： mtproxymax backup-cloud [telegram|rclone|s3|push|status|off]"; return 1 ;;
             esac
             ;;
 

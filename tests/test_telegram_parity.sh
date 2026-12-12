@@ -82,7 +82,6 @@ tg_send_kb() { printf 'admin|%s|%s\n' "$1" "$2" >> "$SENDS"; }
 tg_send_to_kb() { printf '%s|%s|%s\n' "$1" "$2" "$3" >> "$SENDS"; }
 tg_answer_cb() { :; }
 tg_edit() { printf '%s\n---\n%s\n' "$3" "$4" > "$EDITS"; }
-tg_edit_markup() { printf 'markup\n---\n%s\n' "$3" > "$EDITS"; }
 load_tg_settings() { :; }
 is_running() { return 0; }
 is_proxy_running() { return 0; }

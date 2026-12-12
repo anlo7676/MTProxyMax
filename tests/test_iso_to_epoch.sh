@@ -137,10 +137,11 @@ assert_eq "B: sub-second precision does not shift the result" \
 assert_eq "an unparseable value still reports 0" "0" "$(_iso_to_epoch 'not-a-timestamp')"
 assert_eq "an empty value still reports 0" "0" "$(_iso_to_epoch '')"
 
-# The generated daemon carries its own copy inside a heredoc, so it cannot be exercised by
-# sourcing; guard it at the source level. Both copies must force UTC for the busybox branch.
-assert_eq "both copies force UTC on the busybox branch" "2" \
-    "$(grep -c "TZ=UTC date -D '%Y-%m-%dT%H:%M:%S'" "$REPO_ROOT/mtproxymax.sh")"
+# Run the shared helper in a clean shell using the actual generated daemon.
+INSTALL_DIR="$TEST_TMPDIR" telegram_generate_service_script || exit 1
+awk '/^_iso_to_epoch\(\)/,/^}$/' "$TEST_TMPDIR/mtproxymax-telegram.sh" > "$TEST_TMPDIR/epoch.sh"
+assert_eq "generated daemon handles fractional UTC timestamps" "$TRUE_EPOCH" \
+    "$(bash -c 'source "$1"; _iso_to_epoch 2026-03-03T10:00:00.123Z' _ "$TEST_TMPDIR/epoch.sh")"
 
 printf '\n%d tests, %d failures\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

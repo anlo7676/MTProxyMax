@@ -70,7 +70,6 @@ get_cached_ip() { echo "203.0.113.9"; }
 tg_send_kb() { printf '%s\n' "$1" > "$SENT"; }
 tg_send() { printf '%s\n' "$1" > "$SENT"; }
 tg_edit() { :; }
-tg_edit_markup() { :; }
 tg_answer_cb() { :; }
 load_tg_settings() { :; }
 HISTORY_DIR="$INSTALL_DIR/relay_stats/history"

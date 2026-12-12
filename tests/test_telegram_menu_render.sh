@@ -68,7 +68,6 @@ ROLE_TO_RETURN="superadmin"
 _check_tg_role() { echo "$ROLE_TO_RETURN"; }
 EDIT="$TEST_TMPDIR/edit.txt"
 tg_edit() { printf '%s\n%s' "$3" "$4" > "$EDIT"; }
-tg_edit_markup() { printf '%s' "$3" > "$EDIT"; }
 tg_answer_cb() { :; }
 tg_send_to() { :; }
 tg_send() { :; }

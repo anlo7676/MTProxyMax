@@ -74,6 +74,8 @@ assert_eq "failed reuse creates no user" 0 "$(grep -c '^tg_456|' "$SECRETS_FILE"
 repair_code="MTP-DEADBEEF-CAFEBABE"
 echo "$repair_code|1073741824|30|15|5|standard|REDEEMED|old|tg_789|old" >> "$VOUCHERS_FILE"
 voucher_redeem "$repair_code" tg_789 >/dev/null
+assert_eq "ordinary redemption cannot recreate a missing account" 1 "$?"
+voucher_redeem "$repair_code" tg_789 repair >/dev/null
 assert_eq "legacy interrupted redemption is repaired" 0 "$?"
 assert_eq "repair creates the originally assigned account" 1 "$(grep -c '^tg_789|' "$SECRETS_FILE")"
 

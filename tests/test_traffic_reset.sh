@@ -37,8 +37,9 @@ log_success() { :; }
 log_error() { LAST_ERROR="$*"; }
 audit_log() { :; }
 
-SECRETS_LABELS=(alice bob)
-SECRETS_ENABLED=(true true)
+printf '%s\n' 'alice|11111111111111111111111111111111|1|true|0|0|0|0||' \
+    'bob|22222222222222222222222222222222|1|true|0|0|0|0||' > "$SECRETS_FILE"
+load_secrets
 
 METRICS='# HELP test test
 telemt_user_octets_from_client_total{user="alice"} 120

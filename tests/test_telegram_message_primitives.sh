@@ -55,7 +55,7 @@ telegram_generate_service_script
 DAEMON="$INSTALL_DIR/mtproxymax-telegram.sh"
 PRIMS="$TEST_TMPDIR/prims.sh"
 : > "$PRIMS"
-for _fn in _tg_chunk_text _tg_send_pieces _tg_msg_id; do
+for _fn in _tg_chunk_text _tg_send_pieces; do
     awk "/^${_fn}\\(\\)/,/^}\$/" "$DAEMON" >> "$PRIMS"
 done
 assert_eq "primitive extraction is valid bash" 0 \
@@ -150,11 +150,9 @@ POST_N=99
 _tg_send_pieces "111" "" "$_long" '{"inline_keyboard":[[{"text":"x","callback_data":"n"}]]}' >/dev/null
 assert_eq "only the last chunk carries reply_markup" 1 "$(grep -c 'reply_markup' "$POST_LOG")"
 
-# ── message_id extraction ────────────────────────────────────────────────────
-assert_eq "extracts message_id from a send response" 42 \
-    "$(_tg_msg_id '{"ok":true,"result":{"message_id":42,"chat":{"id":1}}}')"
-assert_eq "returns empty when there is no message_id" "" \
-    "$(_tg_msg_id '{"ok":false}')"
+assert_eq "the caller receives the last Telegram response intact" \
+    '{"ok":true,"result":{"message_id":42,"chat":{"id":1}}}' \
+    "$(_tg_send_pieces "111" "" "fine" "")"
 
 printf '\n%d tests, %d failures\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

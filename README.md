@@ -156,6 +156,12 @@ mtproxymax secret quota-reset alice 1
 mtproxymax secret quota-reset alice off
 ```
 
+月度重置只会自动恢复因个人配额耗尽而停用、且仍在有效期内的账户。手动停用、因配额池耗尽停用或旧版本未记录停用原因的账户，需要管理员确认后再启用。代理会保留最后一个启用的密钥，建议单独保留一个管理用密钥。
+
+账户改名时，流量记录、重置日、标签、共享配额池成员关系和已核销兑换码会随之迁移。归档后再使用同名标签创建新账户，新账户不会继承这些记录。恢复归档前应先确认同名账户已移走。
+
+普通兑换不会重建已删除或已归档的账户。管理员核实旧版兑换中断且原账户缺失后，可在服务器上执行 `mtproxymax voucher repair <code> <label>`，标签必须与原核销记录一致。
+
 ### 流量与实时监控
 
 ```bash
@@ -175,6 +181,8 @@ mtproxymax traffic reset-global  # 仅清零服务器累计流量
 mtproxymax traffic reset-users   # 清零全部用户的流量
 mtproxymax traffic reset-all     # 同时清零服务器和用户流量
 ```
+
+**升级提示**：`mtproxymax secret reset-traffic all` 仅清零名为 `all` 的账户。若没有该账户，命令会报错。旧版批量清零脚本请改用 `mtproxymax traffic reset-users`。
 
 ### Telegram 机器人
 
@@ -312,7 +320,7 @@ mtproxymax backup --encrypted
 mtproxymax restore --encrypted /path/to/backup.enc
 ```
 
-自动命名的备份在同一秒内生成时会追加序号。普通备份和迁移包包含密钥单 IP 限速、模板、调优参数和配额重置记录。新归档内的 `SHA256SUMS` 用于检查文件是否损坏，无法证明来源可信。仍可恢复没有校验清单的旧归档，请只导入来自可信来源的文件。
+自动命名的备份在同一秒内生成时会追加序号。普通备份和迁移包包含密钥单 IP 限速、模板、调优参数、配额重置记录和归档账户的关联数据。新归档内的 `SHA256SUMS` 用于检查文件是否损坏，无法证明来源可信。仍可恢复没有校验清单的旧归档，请只导入来自可信来源的文件。
 
 普通恢复会先校验归档并备份当前配置。备份失败时会中止恢复，写入失败时会尝试回滚。恢复成功后请执行 `mtproxymax restart`。加密备份解密后按迁移流程导入，自动应用配置。恢复时，归档包含的配置方案、SSL、集群数据和流量统计目录会整体替换本机对应目录。
 
@@ -341,7 +349,7 @@ mtproxymax backup-cloud off
 
 支持将备份发送到 Telegram 管理员聊天，也可以通过 `rclone`、AWS S3 CLI 或 `s3cmd` 上传到对象存储。
 
-自动云备份在上传成功后才记录完成时间。上传失败时保留本地归档，当天的后续维护任务会重试上传同一份归档。
+Telegram 云备份未指定目标时使用已配置的管理员聊天 ID。rclone 和 S3 需要显式指定目标路径。自动云备份在上传成功后才记录完成时间。上传失败时保留本地归档，当天的后续维护任务会重试上传同一份归档。
 
 ### 主从复制与高可用
 
@@ -420,7 +428,7 @@ mtproxymax secret setlimits <label> <conns> <ips> <quota> [expires]
 mtproxymax secret limits <label>
 mtproxymax secret note <label> [text]
 mtproxymax secret adtag <label> <tag|clear>
-mtproxymax secret reset-traffic <label|all>
+mtproxymax secret reset-traffic <label>
 mtproxymax secret rename <old-label> <new-label>
 mtproxymax secret clone <source-label> <new-label>
 mtproxymax secret extend <label> <days>
