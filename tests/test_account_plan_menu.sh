@@ -17,7 +17,7 @@ printf '%s\n' 'default|11111111111111111111111111111111|1|true|0|0|0|0||' \
     '2|33333333333333333333333333333333|3|true|0|0|0|0||' > "$SECRETS_FILE"
 load_secrets
 [ "$(_plan_index 2)" = 1 ]
-[ "$(_plan_index =2)" = 2 ]
+[ "$(_plan_index '=2')" = 2 ]
 before=$(cksum < "$SECRETS_FILE")
 show_secret_speed_menu <<< $'1\n20\ny'
 show_secret_speed_menu <<< $'1234567890\n5\ny'
