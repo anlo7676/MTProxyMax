@@ -911,26 +911,19 @@ ipqos_write() {
     mv -f "$tmp" "$IP_RATES_FILE"
 }
 
-# Reconcile against the last committed database while holding the writer lock.
-# Match the original secret on rename, then the label on key rotation.
+# Rates belong to labels. A rename explicitly supplies its previous label,
+# even when a legacy database contains duplicate raw credentials.
+declare -A ipqos_renamed_from=()
 ipqos_reconcile() {
-    local name key rest i old
-    local -A owners=() rates=() seen=()
+    local name i old
+    local -A rates=() seen=()
     ipqos_read || return 1
-    if [ ! -s "$IP_RATES_FILE" ] && [ "${ipqos_new_rate:-0}" = 0 ]; then return 0; fi
-    if [ -s "$SECRETS_FILE" ]; then
-        while IFS='|' read -r name key rest; do
-            [[ "$key" =~ ^[0-9a-fA-F]{32}$ ]] || continue
-            owners[${key,,}]="$name"
-        done < "$SECRETS_FILE"
-    fi
     for i in "${!SECRETS_LABELS[@]}"; do
         name="${SECRETS_LABELS[$i]}"
-        key="${SECRETS_KEYS[$i],,}"
-        [[ "$name" =~ ^[a-zA-Z0-9_-]+$ && -n "$key" ]] || return 1
+        [[ "$name" =~ ^[a-zA-Z0-9_-]+$ && -n "${SECRETS_KEYS[$i]}" ]] || return 1
         [ -z "${seen[$name]:-}" ] || { log_error "密钥标签重复：$name"; return 1; }
         seen[$name]=1
-        old="${owners[$key]:-$name}"
+        old="${ipqos_renamed_from[$name]:-$name}"
         rates[$name]="${IP_RATES[$old]:-0}"
         if [ "$name" = "${ipqos_new_label:-}" ]; then
             rates[$name]="${ipqos_new_rate:-0}"
@@ -992,7 +985,8 @@ ipqos_revision() {
 
 ipqos_expected() {
     local file="${1:-$CONFIG_DIR/config.toml}" id
-    id=$(awk -F'"' '/^mtpm_revision = / {print $2}' "$file") || return 1
+    id=$(awk -F'"' '/^\[/ {access=($0=="[access]")}
+        access && /^mtpm_revision = / {print $2}' "$file") || return 1
     [[ "$id" =~ ^[0-9a-f]{32}$ ]] || return 1
     printf 'mtpm-ipqos2 %s\n' "$id"
     # Only read the manager-generated per-IP section, never access.users.
@@ -1043,7 +1037,7 @@ engine_current() {
 engine_listening() {
     local hex
     printf -v hex '%04X' "$1"
-    docker exec "$CONTAINER_NAME" sh -c 'ls -l /proc/1/fd; cat /proc/1/net/tcp /proc/1/net/tcp6 2>/dev/null || :' 2>/dev/null |
+    docker exec "${2:-$CONTAINER_NAME}" sh -c 'ls -l /proc/1/fd; cat /proc/1/net/tcp /proc/1/net/tcp6 2>/dev/null || :' 2>/dev/null |
         awk -v port="$hex" '
         /socket:\[/ {gsub(/[^0-9]/,"",$NF); sockets[$NF]=1}
         $4=="0A" && $2 ~ (":" port "$") && ($10 in sockets) {found=1}
@@ -1053,7 +1047,7 @@ engine_listening() {
 engine_wait_ready() {
     local port="$1" n
     for ((n=0; n<60; n++)); do
-        if engine_listening "$port"; then return 0; fi
+        if engine_listening "$port" "${2:-$CONTAINER_NAME}"; then return 0; fi
         sleep 0.5
     done
     log_error "引擎未能在端口 $port 就绪"
@@ -1085,6 +1079,41 @@ ipqos_patch() {
     }
 }
 
+# A restore can replace instances.conf entirely. Keep the old containers until
+# the primary has acknowledged its new config, so a failed switch is reversible.
+_engine_prepare_instances() {
+    local listing cname port mount state
+    local -A desired=()
+    local i
+    load_instances || return 1
+    for i in "${!INSTANCE_PORTS[@]}"; do
+        if [ "${INSTANCE_ENABLED[$i]}" = true ]; then desired[${INSTANCE_PORTS[$i]}]=1; fi
+    done
+    listing=$(docker ps --format '{{.Names}}') || return 1
+    while read -r cname; do
+        [[ "$cname" =~ ^mtproxymax-([0-9]+)$ ]] || continue
+        port=${BASH_REMATCH[1]}
+        [ -z "${desired[$port]:-}" ] || continue
+        # An unlisted instance can survive an older restore. Verify ownership
+        # before touching a container that merely shares our naming convention.
+        if [ -z "${previous_instances[$port]:-}" ]; then
+            mount=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/telemt"}}{{.Source}}{{end}}{{end}}' "$cname") || return 1
+            [ "$mount" = "$CONFIG_DIR" ] || continue
+        fi
+        if [ "${restoring_instances:-false}" != true ] && [ "$mode" != restart ]; then
+            log_error "仍有独立副实例 $cname 在运行，请先重启代理以同步实例列表"
+            return 1
+        fi
+        docker stop --timeout 10 "$cname" >/dev/null || return 1
+        state=$(docker inspect -f '{{.State.Running}}' "$cname") || state=unknown
+        if [ "$state" != true ]; then stopped_instances+=("$cname"); fi
+        if [ "$state" != false ]; then
+            log_error "无法确认副实例 $cname 已停止，取消切换"
+            return 1
+        fi
+    done <<< "$listing"
+}
+
 # The original container stays available under a temporary name until the
 # candidate owns the listening socket and has acknowledged this config.
 _engine_install() {
@@ -1100,6 +1129,9 @@ _engine_install() {
         printf '%s\n' "$target" > "$IPQOS_MARKER" || return 1
     fi
     engine_preflight "$work/candidate" "$ENGINE_CANDIDATE" || return 1
+    if [ "${restoring_instances:-false}" = true ] || [ "${#IP_RATES[@]}" -gt 0 ]; then
+        _engine_prepare_instances || return 1
+    fi
 
     if $running; then flush_traffic_to_disk 2>/dev/null || true; fi
     if $replace && $launch; then
@@ -1153,7 +1185,9 @@ _engine_rollback() {
     elif $running && $changed && ! $replace; then
         # An unchanged old receipt cannot prove that a delayed update was undone.
         old_id=$(ipqos_revision) || return 1
-        sed "s/^mtpm_revision = .*/mtpm_revision = \"$old_id\"/" "$work/config.toml" > "$CONFIG_DIR/config.toml" || return 1
+        awk -v id="$old_id" '/^\[/ {access=($0=="[access]")}
+            access && /^mtpm_revision = / {$0="mtpm_revision = \"" id "\""}
+            {print}' "$work/config.toml" > "$CONFIG_DIR/config.toml" || return 1
         expected=$(ipqos_expected) || return 1
         docker kill -s SIGHUP "$CONTAINER_NAME" >/dev/null && ipqos_wait "$expected" && engine_wait_ready "$PROXY_PORT" || return 1
     fi
@@ -1162,7 +1196,12 @@ _engine_rollback() {
 _engine_abort() {
     trap - INT TERM HUP
     log_error "引擎更新失败，正在恢复原配置"
-    if ! _engine_rollback; then
+    local cname failed=false
+    _engine_rollback || failed=true
+    for cname in "${stopped_instances[@]}"; do
+        docker start "$cname" >/dev/null && engine_wait_ready "${cname##*-}" "$cname" || failed=true
+    done
+    if $failed; then
         trap - EXIT
         log_error "恢复失败，已保留备份 $work，请检查容器状态"
     fi
@@ -1174,6 +1213,9 @@ _engine_apply_locked() (
     local mode="$1" force="${2:-false}" work target
     local running=false launch=false replace=true enhanced=false
     local changed=false switched=false stopped=false launched=false
+    local -a stopped_instances=()
+    if [ "${restoring_instances:-false}" != true ]; then local -A previous_instances=(); fi
+    local -a INSTANCE_PORTS=() INSTANCE_METRICS_PORTS=() INSTANCE_ENABLED=() INSTANCE_LABELS=()
     local backup_container="${CONTAINER_NAME}-rollback-${BASHPID}"
     if [ "$mode" != speed ]; then
         ipqos_read || return 1
@@ -2489,9 +2531,32 @@ flush_traffic_to_disk() {
 
 # ── Section 8: 密钥 Management ─────────────────────────────
 
+_secret_key_exists() {
+    local existing
+    for existing in "${SECRETS_KEYS[@]}"; do
+        if [ "${existing,,}" = "${1,,}" ]; then return 0; fi
+    done
+    return 1
+}
+
 # Add a new secret
 secret_add() {
-    local label="$1" custom_secret="${2:-}" no_restart="${3:-false}"
+    ipqos_locked _secret_change_locked _secret_add_locked "$@"
+}
+
+_secret_add_locked() {
+    _secret_append "$1" "${2:-}" || return 1
+    _secret_commit "${3:-false}" || return 1
+    _secret_added "$1" "${SECRETS_KEYS[-1]}"
+}
+
+_secret_commit() {
+    save_secrets || return 1
+    if [ "$1" != true ]; then reload_proxy_config || return 1; fi
+}
+
+_secret_append() {
+    local label="$1" custom_secret="${2:-}"
 
     # Validate label
     if [ -z "$label" ]; then
@@ -2529,6 +2594,11 @@ secret_add() {
         return 1
     fi
 
+    if _secret_key_exists "$raw_secret"; then
+        log_error "此密钥值已被其他标签使用"
+        return 1
+    fi
+
     # Add to arrays
     SECRETS_LABELS+=("$label")
     SECRETS_KEYS+=("$raw_secret")
@@ -2540,15 +2610,10 @@ secret_add() {
     SECRETS_EXPIRES+=("0")
     SECRETS_NOTES+=("")
     SECRETS_AD_TAGS+=("")
+}
 
-    # Save
-    save_secrets || return 1
-
-    # Hot-reload config (no restart, no dropped connections)
-    if [ "$no_restart" != "true" ]; then
-        reload_proxy_config || return 1
-    fi
-
+_secret_added() {
+    local label="$1" raw_secret="$2"
     local full_secret
     full_secret=$(build_faketls_secret "$raw_secret")
     local server_ip
@@ -2573,8 +2638,26 @@ secret_add() {
 
 # Remove a secret
 secret_remove() {
-    [ ${#SECRETS_LABELS[@]} -eq 0 ] && load_secrets
-    local label="$1" force="${2:-false}" no_restart="${3:-false}"
+    ipqos_locked _secret_change_locked _secret_remove_locked "$@"
+}
+
+_secret_remove_locked() {
+    local label="$1"
+    if [ "${2:-false}" != true ] && [ -t 0 ]; then
+        echo -e "  ${YELLOW}是否移除密钥 '${label}'？使用此密钥的用户将断开连接。${NC}"
+        echo -en "  ${BOLD}请输入 'yes' 确认：${NC} "
+        local confirm
+        read -r confirm
+        [ "$confirm" = yes ] || { log_info "操作已取消"; return 0; }
+    fi
+    _secret_remove_entry "$label" || return 1
+    _secret_commit "${3:-false}" || return 1
+    log_success "密钥 '${label}' 已移除"
+    audit_log "secret remove ${label}" || true
+}
+
+_secret_remove_entry() {
+    local label="$1"
 
     local idx=-1
     local i
@@ -2594,19 +2677,6 @@ secret_remove() {
     if [ ${#SECRETS_LABELS[@]} -le 1 ]; then
         log_error "不能移除最后一个密钥——代理至少需要保留一个密钥"
         return 1
-    fi
-
-    # Confirm unless forced or non-interactive
-    if [ "$force" != "true" ]; then
-        if [ ! -t 0 ]; then
-            force="true"
-        else
-            echo -e "  ${YELLOW}是否移除密钥 '${label}'？使用此密钥的用户将断开连接。${NC}"
-            echo -en "  ${BOLD}请输入 'yes' 确认：${NC} "
-            local confirm
-            read -r confirm
-            [ "$confirm" != "yes" ] && { log_info "操作已取消"; return 0; }
-        fi
     fi
 
     # Remove from arrays (rebuild without the index)
@@ -2635,19 +2705,14 @@ secret_remove() {
     SECRETS_EXPIRES=("${new_expires[@]}")
     SECRETS_NOTES=("${new_notes[@]}")
     SECRETS_AD_TAGS=("${new_adtags[@]}")
-
-    save_secrets || return 1
-
-    if [ "$no_restart" != "true" ]; then
-        reload_proxy_config || return 1
-    fi
-
-    log_success "密钥 '${label}' 已移除"
-    audit_log "secret remove ${label}"
 }
 
 # Batch add multiple secrets (single restart)
 secret_add_batch() {
+    ipqos_locked _secret_change_locked _secret_add_batch_locked "$@"
+}
+
+_secret_add_batch_locked() {
     local label
     local no_restart="false"
     if [ "$1" = "true" ] || [ "$1" = "false" ]; then
@@ -2660,18 +2725,20 @@ secret_add_batch() {
         return 1
     fi
 
-    local added=0 failed=0
+    local added=0 failed=0 i first=${#SECRETS_LABELS[@]}
     for label in "${labels[@]}"; do
-        if secret_add "$label" "" "true"; then
+        if _secret_append "$label"; then
             added=$((added + 1))
         else
             failed=$((failed + 1))
         fi
     done
 
-    # Single hot-reload after all additions
-    if [ "$no_restart" != "true" ] && [ "${added:-0}" -gt 0 ]; then
-        reload_proxy_config
+    if [ "$added" -gt 0 ]; then
+        _secret_commit "$no_restart" || return 1
+        for ((i=first; i<${#SECRETS_LABELS[@]}; i++)); do
+            _secret_added "${SECRETS_LABELS[$i]}" "${SECRETS_KEYS[$i]}"
+        done
     fi
 
     echo ""
@@ -2680,6 +2747,10 @@ secret_add_batch() {
 
 # Batch remove multiple secrets (single restart)
 secret_remove_batch() {
+    ipqos_locked _secret_change_locked _secret_remove_batch_locked "$@"
+}
+
+_secret_remove_batch_locked() {
     local force="${1:-false}"
     shift 2>/dev/null || true
     local no_restart="false"
@@ -2718,17 +2789,19 @@ secret_remove_batch() {
     fi
 
     local removed=0 failed=0
+    local -a removed_labels=()
     for l in "${labels[@]}"; do
-        if secret_remove "$l" "true" "true"; then
+        if _secret_remove_entry "$l"; then
+            removed_labels+=("$l")
             removed=$((removed + 1))
         else
             failed=$((failed + 1))
         fi
     done
 
-    # Single hot-reload after all removals
-    if [ "$no_restart" != "true" ] && [ "${removed:-0}" -gt 0 ]; then
-        reload_proxy_config
+    if [ "$removed" -gt 0 ]; then
+        _secret_commit "$no_restart" || return 1
+        for l in "${removed_labels[@]}"; do audit_log "secret remove $l" || true; done
     fi
 
     echo ""
@@ -3345,6 +3418,8 @@ _secret_rename_locked() {
         [ "${SECRETS_LABELS[$i]}" = "$new_label" ] && { log_error "密钥 '${new_label}' 已存在"; return 1; }
     done
 
+    local -A ipqos_renamed_from=()
+    ipqos_renamed_from[$new_label]="$old_label"
     SECRETS_LABELS[$idx]="$new_label"
     save_secrets || return 1
     reload_proxy_config || return 1
@@ -3400,10 +3475,6 @@ _secret_clone_locked() {
     local src_label="$1" new_label="$2"
     [ -z "$src_label" ] || [ -z "$new_label" ] && { log_error "用法： mtproxymax secret clone <source-label> <new-label>"; return 1; }
 
-    # Validate new label
-    [[ "$new_label" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "标签只能包含字母、数字、下划线和连字符"; return 1; }
-    [ ${#new_label} -gt 32 ] && { log_error "标签长度不得超过 32 个字符"; return 1; }
-
     # Find source
     local idx=-1 i
     for i in "${!SECRETS_LABELS[@]}"; do
@@ -3411,25 +3482,17 @@ _secret_clone_locked() {
     done
     [ "${idx:--1}" -eq -1 ] && { log_error "密钥 '${src_label}' 未找到"; return 1; }
 
-    # Check new label doesn't exist
-    for i in "${!SECRETS_LABELS[@]}"; do
-        [ "${SECRETS_LABELS[$i]}" = "$new_label" ] && { log_error "密钥 '${new_label}' 已存在"; return 1; }
-    done
-
     local ipqos_new_label="$new_label" ipqos_new_rate="${IP_RATES[$src_label]:-0}"
-    SECRETS_LABELS+=("$new_label")
-    SECRETS_KEYS+=("$(generate_secret)")
-    SECRETS_CREATED+=("$(date +%s)")
-    SECRETS_ENABLED+=("true")
-    SECRETS_MAX_CONNS+=("${SECRETS_MAX_CONNS[$idx]:-0}")
-    SECRETS_MAX_IPS+=("${SECRETS_MAX_IPS[$idx]:-0}")
-    SECRETS_QUOTA+=("${SECRETS_QUOTA[$idx]:-0}")
-    SECRETS_EXPIRES+=("${SECRETS_EXPIRES[$idx]:-0}")
-    SECRETS_NOTES+=("${SECRETS_NOTES[$idx]:-}")
-    SECRETS_AD_TAGS+=("${SECRETS_AD_TAGS[$idx]:-}")
+    local dest_idx=${#SECRETS_LABELS[@]}
+    _secret_append "$new_label" || return 1
+    SECRETS_MAX_CONNS[$dest_idx]="${SECRETS_MAX_CONNS[$idx]:-0}"
+    SECRETS_MAX_IPS[$dest_idx]="${SECRETS_MAX_IPS[$idx]:-0}"
+    SECRETS_QUOTA[$dest_idx]="${SECRETS_QUOTA[$idx]:-0}"
+    SECRETS_EXPIRES[$dest_idx]="${SECRETS_EXPIRES[$idx]:-0}"
+    SECRETS_NOTES[$dest_idx]="${SECRETS_NOTES[$idx]:-}"
+    SECRETS_AD_TAGS[$dest_idx]="${SECRETS_AD_TAGS[$idx]:-}"
 
-    save_secrets || return 1
-    reload_proxy_config || return 1
+    _secret_commit false || return 1
 
     local full_secret server_ip
     full_secret=$(build_faketls_secret "${SECRETS_KEYS[${#SECRETS_KEYS[@]}-1]}")
@@ -3488,6 +3551,10 @@ secret_export() {
 
 # Import secrets from CSV file
 secret_import() {
+    ipqos_locked _secret_change_locked _secret_import_locked "$@"
+}
+
+_secret_import_locked() {
     local label key col3 col4 col5 col6 col7 col8 col9 col10 col_rest
     local file="$1"
     [ -z "$file" ] && { log_error "用法： mtproxymax secret import <file>"; return 1; }
@@ -3501,7 +3568,7 @@ secret_import() {
         for i in "${!SECRETS_LABELS[@]}"; do
             [ "${SECRETS_LABELS[$i]}" = "$label" ] && { exists=true; break; }
         done
-        if $exists; then
+        if $exists || _secret_key_exists "$key"; then
             skipped=$((skipped + 1))
             continue
         fi
@@ -4219,6 +4286,7 @@ _secret_unarchive_locked() {
     local ipqos_new_label="$label" ipqos_new_rate
     IFS='|' read -r _l key created enabled mc mi q ex notes ad_tag ipqos_new_rate <<< "$line"
     [[ "${ipqos_new_rate:-0}" =~ ^(0|[1-9][0-9]{0,3}|10000)$ ]] || return 1
+    if _secret_key_exists "$key"; then log_error "归档密钥值已被其他标签使用"; return 1; fi
     SECRETS_LABELS+=("$label")
     SECRETS_KEYS+=("$key")
     SECRETS_CREATED+=("$created")
@@ -4299,6 +4367,10 @@ secret_top() {
 
 # Purge disabled or expired secrets
 secret_purge_disabled() {
+    ipqos_locked _secret_change_locked _secret_purge_disabled_locked "$@"
+}
+
+_secret_purge_disabled_locked() {
     local to_purge=() i
     local now_s; now_s=$(date +%s)
     for i in "${!SECRETS_LABELS[@]}"; do
@@ -4322,10 +4394,12 @@ secret_purge_disabled() {
         local l count=0
         for l in "${to_purge[@]}"; do
             log_info "正在清除密钥：'${l}'"
-            secret_remove "$l" "true" "true"
+            _secret_remove_entry "$l" || return 1
             count=$((count + 1))
         done
-        if is_proxy_running; then restart_proxy_container; fi
+        save_secrets || return 1
+        if is_proxy_running; then restart_proxy_container || return 1; fi
+        for l in "${to_purge[@]}"; do audit_log "secret remove $l" || true; done
         log_success "已清除 ${count} 个已禁用或过期的密钥"
     else
         log_info "没有可清除的已禁用或过期密钥"
@@ -4381,6 +4455,7 @@ secret_rename_prefix() {
 
 _secret_rename_prefix_locked() {
     local old_p="$1" new_p="$2" count=0 i
+    local -A ipqos_renamed_from=()
     [ -z "$old_p" ] && { log_error "用法： mtproxymax secret rename-prefix <old_prefix> <new_prefix>"; return 1; }
     for i in "${!SECRETS_LABELS[@]}"; do
         local label="${SECRETS_LABELS[$i]}"
@@ -4388,6 +4463,7 @@ _secret_rename_prefix_locked() {
             local new_label="${new_p}${label#$old_p}"
             if [[ "$new_label" =~ ^[a-zA-Z0-9_-]+$ ]] && [ ${#new_label} -le 32 ]; then
                 log_info "Renaming '${label}' -> '${new_label}'"
+                ipqos_renamed_from[$new_label]="$label"
                 SECRETS_LABELS[$i]="$new_label"
                 count=$((count + 1))
             else
@@ -4487,18 +4563,23 @@ _profile_save_locked() {
     mkdir -p "$dir" || return 1
     _snapshot_files "$dir" "${MIGRATION_FILES[@]}" || return 1
     if [ ! -f "$IP_RATES_FILE" ]; then rm -f "$dir/${IP_RATES_FILE##*/}" || return 1; fi
+    if [ ! -f "$INSTANCES_FILE" ]; then rm -f "$dir/${INSTANCES_FILE##*/}" || return 1; fi
     echo "$(date +%s)" > "${dir}/.timestamp" || return 1
     log_success "Profile '${name}' saved"
 }
 
 # A full set of secrets predating per-IP rates has no overrides.
 _restore_manager_config() {
-    local src="$1" snapshot
+    local src="$1" snapshot port restoring_instances=true
+    local -A previous_instances=()
+    load_instances || return 1
+    for port in "${INSTANCE_PORTS[@]}"; do previous_instances[$port]=1; done
     snapshot=$(mktemp -d "$INSTALL_DIR/.restore.XXXXXX") || return 1
     _snapshot_files "$snapshot" "${MIGRATION_FILES[@]}" || { rm -rf "$snapshot"; return 1; }
     if ! _apply_manager_config "$src"; then
         _restore_files "$snapshot" "${MIGRATION_FILES[@]}" || return 1
         load_settings
+        load_instances || return 1
         load_secrets || return 1
         rm -rf "$snapshot"
         return 1
@@ -4513,15 +4594,19 @@ _apply_manager_config() {
         [ -f "$src/$base" ] || continue
         cp "$src/$base" "$f" && chmod 600 "$f" || return 1
     done
-    if [ -f "$src/${SECRETS_FILE##*/}" ] && [ ! -f "$src/${IP_RATES_FILE##*/}" ]; then
-        rm -f "$IP_RATES_FILE" || return 1
+    if [ -f "$src/${SECRETS_FILE##*/}" ]; then
+        [ -f "$src/${IP_RATES_FILE##*/}" ] || rm -f "$IP_RATES_FILE" || return 1
+        if [ ! -f "$src/${INSTANCES_FILE##*/}" ] && [ -s "$IP_RATES_FILE" ]; then
+            rm -f "$INSTANCES_FILE" || return 1
+        fi
     fi
     load_settings
+    load_instances || return 1
     load_secrets || return 1
     if is_proxy_running; then
         restart_proxy_container
     else
-        reload_proxy_config
+        _engine_apply_locked restore
     fi
 }
 
@@ -6968,11 +7053,47 @@ run_diag_dump() {
     log_success "诊断归档已创建：${CYAN}${tar_path}${NC}"
 }
 
+_snapshot_save_locked() {
+    local target="$1" file tmp
+    local -a entries=()
+    for file in "${snapshot_files[@]}" "$PROFILES_DIR" "$SSL_DIR"; do
+        if [ -e "$file" ]; then entries+=("${file##*/}"); fi
+    done
+    [ "${#entries[@]}" -gt 0 ] || { log_error "没有可保存的配置"; return 1; }
+    tmp=$(_mktemp "$snap_dir") || return 1
+    if ! tar -czf "$tmp" -C "$INSTALL_DIR" "${entries[@]}" || ! mv -f "$tmp" "$target"; then
+        rm -f "$tmp"
+        log_error "创建快照失败"
+        return 1
+    fi
+}
+
+_snapshot_restore_locked() {
+    local target="$1" src dir rc=0
+    # Reuse the profile restore path but only for files included in snapshots.
+    local -a MIGRATION_FILES=("${snapshot_files[@]}")
+    src=$(mktemp -d "$INSTALL_DIR/.snapshot.XXXXXX") || return 1
+    if ! tar -xzf "$target" -C "$src"; then
+        log_error "无法解压快照"
+        rc=1
+    elif _restore_manager_config "$src"; then
+        for dir in profiles ssl; do
+            [ -d "$src/$dir" ] || continue
+            cp -a "$src/$dir" "$INSTALL_DIR/" || { log_error "恢复 $dir 目录失败"; rc=1; }
+        done
+    else
+        rc=1
+    fi
+    rm -rf "$src"
+    return "$rc"
+}
+
 run_snapshot() {
-    local _f
+    local -a snapshot_files=("$SETTINGS_FILE" "$SECRETS_FILE" "$IP_RATES_FILE" "$INSTANCES_FILE"
+        "$UPSTREAMS_FILE" "$_TUNE_FILE" "$BANLIST_FILE" "$SPEED_LIMITS_FILE" "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE")
     local action="${1:-create}"
     local snap_dir="${INSTALL_DIR}/snapshots"
-    mkdir -p "$snap_dir" 2>/dev/null && chmod 700 "$snap_dir" 2>/dev/null || true
+    mkdir -p "$snap_dir" && chmod 700 "$snap_dir" || return 1
     
     case "$action" in
         create|save)
@@ -6980,13 +7101,7 @@ run_snapshot() {
             local name="${2:-snap_$(date +%Y%m%d_%H%M%S)}"
             [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "快照名称无效（只能使用 a-z、0-9、_ 和 -）"; return 1; }
             local target="${snap_dir}/${name}.tar.gz"
-            local -a _snap_files=()
-            for _f in settings.conf secrets.conf upstreams.conf tunings.conf banlist.conf speed_limits.conf ssl.conf cloud_backup.conf; do
-                [ -f "${INSTALL_DIR}/${_f}" ] && _snap_files+=("$_f")
-            done
-            [ -d "${INSTALL_DIR}/profiles" ] && _snap_files+=("profiles")
-            [ -d "${INSTALL_DIR}/ssl" ] && _snap_files+=("ssl")
-            tar -czf "$target" -C "$INSTALL_DIR" "${_snap_files[@]}" 2>/dev/null || true
+            ipqos_locked _snapshot_save_locked "$target" || return 1
             log_success "配置快照已创建：${CYAN}${target}${NC}"
             ;;
         list|"")
@@ -7010,10 +7125,8 @@ run_snapshot() {
                 return 1
             fi
             log_info "正在从 ${target} 恢复配置..."
-            tar -xzf "$target" -C "$INSTALL_DIR" 2>/dev/null || { log_error "无法解压快照"; return 1; }
-            load_settings
-            log_success "快照已成功恢复，正在重新加载代理..."
-            reload_proxy_config
+            ipqos_locked _snapshot_restore_locked "$target" || return 1
+            log_success "快照已恢复，配置已应用"
             ;;
         *)
             log_error "用法： mtproxymax snapshot [create <name>|restore <name>|list]"

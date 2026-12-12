@@ -16,7 +16,7 @@ speed_limit_apply() { echo "HTB" >> "$INSTALL_DIR/calls"; }
 docker() {
     echo "$*" >> "$INSTALL_DIR/calls"
     case "$1" in
-        info|image|stop|rename|start|rm|kill) return 0 ;;
+        info|image|stop|rename|start|rm|kill|ps) return 0 ;;
         inspect) echo "$active" ;;
         run)
             [ "${preflight:-ok}" = ok ] || return 1
