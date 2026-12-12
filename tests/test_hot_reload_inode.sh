@@ -61,13 +61,14 @@ docker() {
         run)     echo "$*" >> "$DOCKER_RUN_LOG"; return 0 ;;
         kill)    [ "$KILL_FAILS" = "true" ] && return 1; return 0 ;;
         ps)      [ "$INSTANCE_UP" = "true" ] && echo "mtproxymax-8443"; return 0 ;;
-        inspect) echo "0"; return 0 ;;
+        inspect) if [[ "$3" == *Mounts* ]]; then echo "$CONFIG_DIR"; else echo "0"; fi; return 0 ;;
         exec)    return 1 ;;
         *)       return 0 ;;
     esac
 }
 
 is_proxy_running()    { [ "$PROXY_RUNNING" = "true" ]; }
+engine_wait_ready() { return 0; }
 flush_traffic_to_disk() { return 0; }
 speed_limit_apply()   { return 0; }
 restart_proxy_container() { RESTARTS=$((RESTARTS + 1)); return 0; }
@@ -110,7 +111,15 @@ cat > "$INSTANCES_FILE" <<'EOF'
 EOF
 
 : > "$DOCKER_RUN_LOG"
-_start_all_instances 2>/dev/null
+(
+    SECRETS_LABELS=(sample)
+    SECRETS_KEYS=(11111111222222223333333344444444)
+    SECRETS_ENABLED=(true)
+    _launch_proxy_container() { :; }
+    _proxy_started() { :; }
+    run_proxy_container
+) 2>/dev/null
+assert_eq "primary and secondary switch completes" 0 "$?"
 
 INST_CFG="${CONFIG_DIR}/config-8443.toml"
 if [ -f "$INST_CFG" ]; then

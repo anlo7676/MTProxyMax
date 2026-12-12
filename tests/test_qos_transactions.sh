@@ -16,31 +16,49 @@ _proxy_started() { :; }
 _engine_config_in_sync() { :; }
 is_proxy_running() { return 0; }
 _launch_proxy_container() { [ "${fail_launch:-}" != yes ]; }
-engine_wait_ready() { echo "ready $*" >> "$calls"; }
+engine_wait_ready() {
+    echo "ready $*" >> "$calls"
+    if [ "${fail_ready:-}" = "${2:-$CONTAINER_NAME}" ] && [ ! -f "$INSTALL_DIR/failed-once" ]; then
+        touch "$INSTALL_DIR/failed-once"
+        return 1
+    fi
+    return 0
+}
 calls="$INSTALL_DIR/calls"
 live="$INSTALL_DIR/secondaries"
 : > "$live"
 docker() {
     echo "$*" >> "$calls"
     case "$1" in
-        info|image|kill|rename|rm) return 0 ;;
+        info|image|kill|rename) return 0 ;;
+        container) return 1 ;;
+        rm)
+            if [[ "$2" = -f && "$3" =~ ^mtproxymax-[0-9]+$ ]]; then sed -i "/^$3$/d" "$live"; fi
+            return 0 ;;
         ps) cat "$live" ;;
         inspect)
             case "$3" in
-                *Mounts*) echo "$CONFIG_DIR" ;;
+                *Mounts*) if [ "${foreign:-}" = "$4" ]; then echo /unrelated; else echo "$CONFIG_DIR"; fi ;;
                 *Running*) if grep -Fxq "$4" "$live"; then echo true; else echo false; fi ;;
                 *) echo "$DOCKER_IMAGE_BASE:$(engine_target_version)" ;;
             esac ;;
         run)
+            if [ "$2" = -d ]; then
+                [ "$3" = --name ] && [ "${fail_run:-}" != "$4" ] || return 1
+                echo "$4" >> "$live"
+                return 0
+            fi
             [ "$2" = --rm ] && [ "${bad_check:-}" != yes ] || return 1
             echo mtpm-ipqos2 ;;
         exec)
-            if [ "${reject:-}" = removal ] && ! grep -q '^alice = ' "$CONFIG_DIR/config.toml"; then
+            local cfg="$CONFIG_DIR/config.toml"
+            if [ "$2" != "$CONTAINER_NAME" ]; then cfg="$CONFIG_DIR/config-${2##*-}.toml"; fi
+            if [ "${reject:-}" = removal ] && [ "$2" = "${reject_container:-$CONTAINER_NAME}" ] && ! grep -q '^alice = ' "$cfg"; then
                 echo "$old_receipt"
             elif [ "${reject:-}" = yes ] && grep -q 'up_bps = 9000000,' "$CONFIG_DIR/config.toml"; then
                 echo "$old_receipt"
             else
-                ipqos_expected
+                ipqos_expected "$cfg"
             fi ;;
         stop)
             [ "$4" != "$CONTAINER_NAME" ] || return 0
@@ -161,3 +179,129 @@ test ! -s "$INSTANCES_FILE"
 test "${#INSTANCE_PORTS[@]}" = 0
 grep -qx 'alice|5' "$IP_RATES_FILE"
 echo '  PASS running secondary instances reconciled and recovered on switch failure'
+
+
+# No rules are installed yet. An ordinary restart must still reconcile orphans.
+: > "$IP_RATES_FILE"
+generate_telemt_config
+echo mtproxymax-8443 > "$live"
+if secret_speed alice 5; then exit 1; fi
+cli_main restart
+test ! -s "$live"
+secret_speed alice 5
+echo '  PASS restart clears an unregistered instance before the first rate is set'
+
+# A full single-instance snapshot may have neither a rate nor an instance file.
+secret_speed alice 0
+mkdir -p "$SSL_DIR"
+echo saved > "$SSL_DIR/version"
+rm -f "$IP_RATES_FILE" "$INSTANCES_FILE"
+profile_save plan
+run_snapshot create no_limits
+secret_speed alice 20
+profile_save plan
+echo current > "$SSL_DIR/version"
+(
+    cp() {
+        if [ "$1" = -a ] && [[ "$2" == */ssl ]]; then return 1; fi
+        command cp "$@"
+    }
+    : > "$calls"
+    if run_snapshot restore no_limits; then exit 1; fi
+    test ! -s "$calls"
+)
+test "$(cat "$IP_RATES_FILE")" = 'alice|20'
+test "$(cat "$SSL_DIR/version")" = current
+if bad_check=yes run_snapshot restore no_limits; then exit 1; fi
+test "$(cat "$PROFILES_DIR/plan/secret_ip_limits.conf")" = 'alice|20'
+test "$(cat "$SSL_DIR/version")" = current
+test "$(cat "$IP_RATES_FILE")" = 'alice|20'
+echo '  PASS directory copy and engine preflight failures preserve the entire snapshot state'
+
+secret_speed alice 0
+printf '%s\n' '8443|9092|true|a' '8444|9094|true|b' > "$INSTANCES_FILE"
+printf '%s\n' mtproxymax-8443 mtproxymax-8444 > "$live"
+profile_save multi
+run_snapshot restore no_limits
+test ! -s "$live"
+test ! -s "$INSTANCES_FILE"
+test ! -e "$PROFILES_DIR/plan/secret_ip_limits.conf"
+test "$(cat "$SSL_DIR/version")" = saved
+profile_load plan
+test ! -s "$IP_RATES_FILE"
+echo '  PASS complete tree replacement drops stale profile rates and missing instances'
+
+# Switch to two secondary instances. If the second fails, retire neither the
+# original primary nor its old policy. Discard any first candidate already up.
+printf '%s\n' '8443|9092|true|a' '8444|9094|true|b' > "$INSTANCES_FILE"
+profile_save multi
+rm "$INSTANCES_FILE"
+secret_speed alice 5
+before=$(cksum "$CONFIG_DIR/config.toml" "$IP_RATES_FILE" "$INSTALL_DIR/.telemt_version")
+: > "$calls"
+if fail_run=mtproxymax-8444 profile_load multi; then exit 1; fi
+test "$before" = "$(cksum "$CONFIG_DIR/config.toml" "$IP_RATES_FILE" "$INSTALL_DIR/.telemt_version")"
+grep -qx 'start mtproxymax' "$calls"
+test ! -s "$INSTANCES_FILE"
+test ! -s "$live"
+if fail_ready=mtproxymax-8444 profile_load multi; then exit 1; fi
+test "$before" = "$(cksum "$CONFIG_DIR/config.toml" "$IP_RATES_FILE" "$INSTALL_DIR/.telemt_version")"
+test ! -s "$live"
+profile_load multi
+test "$(wc -l < "$live")" = 2
+echo '  PASS a failed launch or readiness check rolls back the primary and all new instances'
+
+# Exercise replacement of existing containers, including name and port recovery.
+before=$(cksum "$CONFIG_DIR"/config*.toml)
+: > "$calls"
+if fail_run=mtproxymax-8444 cli_main restart; then exit 1; fi
+test "$before" = "$(cksum "$CONFIG_DIR"/config*.toml)"
+for p in 8443 8444; do
+    grep -Eq "^rename mtproxymax-$p-rollback-[0-9]+ mtproxymax-$p$" "$calls"
+    grep -qx "start mtproxymax-$p" "$calls"
+done
+test "$(sort -u "$live" | wc -l)" = 2
+echo '  PASS old secondary names, configs and running state restored after cold failure'
+
+for reject_container in mtproxymax mtproxymax-8444; do
+    : > "$calls"
+    old_receipt=$(ipqos_expected)
+    if reject=removal cli_main secret remove alice; then exit 1; fi
+    grep -q '^alice|' "$SECRETS_FILE"
+    for cfg in "$CONFIG_DIR"/config*.toml; do grep -q '^alice = ' "$cfg"; done
+    for cname in mtproxymax mtproxymax-8443 mtproxymax-8444; do
+        grep -qx "kill -s SIGHUP $cname" "$calls"
+    done
+    test "$(ipqos_expected)" != "$old_receipt"
+    if compgen -G "$INSTALL_DIR/.ipqos.*" >/dev/null; then exit 1; fi
+done
+cli_main secret remove alice
+if grep -q '^alice = ' "$CONFIG_DIR"/config*.toml; then exit 1; fi
+echo '  PASS primary and secondary reload receipts verified independently on apply and rollback'
+
+before=$(cksum "$INSTANCES_FILE" "$CONFIG_DIR/config.toml")
+primary_before=$(cksum "$CONFIG_DIR/config.toml")
+rows_before=$(grep -E '^[0-9]' "$INSTANCES_FILE")
+if fail_run=mtproxymax-8445 cli_main instance add 8445 third; then exit 1; fi
+test "$before" = "$(cksum "$INSTANCES_FILE" "$CONFIG_DIR/config.toml")"
+test ! -e "$CONFIG_DIR/config-8445.toml"
+rm -f "$INSTALL_DIR/failed-once"
+if fail_ready=mtproxymax-8445 cli_main instance add 8445 third; then exit 1; fi
+test "$before" = "$(cksum "$INSTANCES_FILE" "$CONFIG_DIR/config.toml")"
+test ! -e "$CONFIG_DIR/config-8445.toml"
+cli_main instance add 8445 third
+grep -qx 'mtproxymax-8445' "$live"
+grep -q '^8445|' "$INSTANCES_FILE"
+cli_main instance remove 8445
+test "$primary_before" = "$(cksum "$CONFIG_DIR/config.toml")"
+test "$rows_before" = "$(grep -E '^[0-9]' "$INSTANCES_FILE")"
+test "$(wc -l < "$live")" = 2
+echo '  PASS standalone add commits only after successful startup and readiness'
+
+: > "$calls"
+if foreign=mtproxymax-8443 cli_main restart; then exit 1; fi
+if foreign=mtproxymax-8443 cli_main instance remove 8443; then exit 1; fi
+if grep -Eq '^(stop|rm|rename) .*mtproxymax-8443' "$calls"; then exit 1; fi
+grep -qx 'mtproxymax-8443' "$live"
+grep -q '^8443|' "$INSTANCES_FILE"
+echo '  PASS names alone cannot authorize replacement or removal of foreign containers'
