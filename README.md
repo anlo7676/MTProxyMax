@@ -149,7 +149,7 @@ mtproxymax secret extend alice 30
 
 每个 Telegram 客户端通常会建立约 3 个 TCP 连接。限制设备数量时应预留余量，例如 `conns 15` 大约适合 5 台设备。移动网络可能短时间切换 IP，同一 Wi-Fi 下的多台设备也可能共享同一公网 IP，因此 IP 限制更适合作为辅助措施。
 
-配置每月自动重置配额：
+通过 `mtproxymax onboard alice` 开通有配额的账户时，脚本会把开通日设为每月重置日，从次月开始重置。遇到没有该日期的月份，重置日为当月最后一天。也可以手动修改或关闭自动重置。
 
 ```bash
 mtproxymax secret quota-reset alice 1
@@ -177,6 +177,8 @@ mtproxymax traffic reset-all     # 同时清零服务器和用户流量
 ```
 
 ### Telegram 机器人
+
+安装或更新时，systemd 和 OpenRC 会启用 `mtproxymax-telegram` 后台服务。未配置机器人、禁用机器人或移除机器人凭据后，服务仍会采集流量并执行配额检查、到期处理和定期维护。请保留该服务运行。
 
 通过向导启用或重新配置机器人：
 
@@ -298,7 +300,7 @@ mtproxymax speed-limit list
 mtproxymax speed-limit remove 443
 ```
 
-配置优惠时段后，可以在指定时段暂停配额计费。
+配置优惠时段后，后台采样和代理停止前的流量保存都会暂停扣减用户配额。服务器总流量仍会累计。
 
 ### 备份、恢复与迁移
 
@@ -314,7 +316,7 @@ mtproxymax restore --encrypted /path/to/backup.enc
 
 普通恢复会先校验归档并备份当前配置。备份失败时会中止恢复，写入失败时会尝试回滚。恢复成功后请执行 `mtproxymax restart`。加密备份解密后按迁移流程导入，自动应用配置。恢复时，归档包含的配置方案、SSL、集群数据和流量统计目录会整体替换本机对应目录。
 
-恢复包含流量统计的备份后，脚本会保留累计值，暂停采样和配额检查，直到新容器启动并通过检查。若重启失败，请排除故障后再次执行 `mtproxymax restart`。恢复前会检查密钥限速与独立副实例是否冲突。覆盖保存配置方案时，已删除的模板、调优参数和配额重置文件也会从方案中移除。
+恢复包含流量统计的备份后，脚本会保留累计值，暂停采样和配额检查，直到新容器启动并通过检查。若重启失败，请排除故障后再次执行 `mtproxymax restart`。恢复前会检查密钥记录、重复标签，以及密钥限速与独立副实例是否冲突。覆盖保存配置方案时，已删除的模板、调优参数和配额重置文件也会从方案中移除。
 
 服务器迁移：
 
@@ -353,7 +355,7 @@ mtproxymax replication status
 mtproxymax replication logs
 ```
 
-主节点会通过 SSH/rsync 将设置、密钥、标签和策略同步到从节点。请先配置基于密钥的 SSH 登录，并限制同步账户的权限。
+主节点会通过 SSH/rsync 同步密钥、标签和策略，从节点保留本机 `settings.conf`。启用变更后重启时，删除限速配置也会触发重启。远端重启失败会标记为 `error`，下次同步会重试。请先配置基于密钥的 SSH 登录，并限制同步账户的权限。
 
 ### 性能与自愈
 
@@ -501,7 +503,7 @@ mtproxymax secret adtag <label> clear
 | `/opt/mtproxymax/admins.conf` | Telegram 管理员角色 |
 | `/opt/mtproxymax/backups/` | 本地备份 |
 | `/etc/systemd/system/mtproxymax.service` | 代理服务 |
-| `/etc/systemd/system/mtproxymax-bot.service` | Telegram 机器人服务 |
+| `/etc/systemd/system/mtproxymax-telegram.service` | 定期维护和可选的 Telegram 机器人服务 |
 
 这些文件可能包含代理密钥、机器人令牌和其他敏感数据。请限制访问权限，不要提交到公开仓库或粘贴到公开问题中。
 

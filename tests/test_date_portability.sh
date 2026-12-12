@@ -97,12 +97,8 @@ load_secrets() { :; }
 log_info() { :; }
 log_success() { :; }
 log_error() { :; }
-secret_add() { return 0; }
-secret_edit_note() { return 0; }
-reload_proxy_config() { return 0; }
-
 CAPTURED_EXPIRY=""
-secret_set_limits() {
+_provision_locked() {
     CAPTURED_EXPIRY="$5"
     return 0
 }

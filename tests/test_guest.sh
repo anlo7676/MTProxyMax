@@ -53,22 +53,10 @@ CAPTURED_EXPIRY=""
 CAPTURED_NOTE=""
 RELOADS=0
 
-secret_add() {
-    CAPTURED_LABEL="$1"
-    return 0
-}
-
-secret_set_limits() {
-    CAPTURED_LABEL="$1"
-    CAPTURED_QUOTA="$4"
-    CAPTURED_EXPIRY="$5"
-    return 0
-}
-
-secret_edit_note() {
-    CAPTURED_LABEL="$1"
-    CAPTURED_NOTE="$2"
-    return 0
+_secret_added() {
+    # Inspect the actual committed record after the single reload.
+    IFS='|' read -r CAPTURED_LABEL _ _ _ _ _ CAPTURED_QUOTA CAPTURED_EXPIRY CAPTURED_NOTE _ \
+        < <(grep "^$1|" "$SECRETS_FILE")
 }
 
 reload_proxy_config() {
@@ -98,7 +86,7 @@ status=$?
 assert_status "quota guest creation succeeds" 0 "$status"
 assert_eq "quota label survives load_secrets" "trial1g" "$CAPTURED_LABEL"
 assert_eq "1gb is converted to bytes" "1073741824" "$CAPTURED_QUOTA"
-assert_eq "quota-only guest has no expiry" "" "$CAPTURED_EXPIRY"
+assert_eq "quota-only guest has no expiry" "0" "$CAPTURED_EXPIRY"
 assert_eq "quota guest note is recorded" "🔥 Burner link (1gb)" "$CAPTURED_NOTE"
 assert_eq "quota configuration reloads once" "1" "$RELOADS"
 

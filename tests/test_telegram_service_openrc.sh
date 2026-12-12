@@ -218,7 +218,7 @@ assert_warn_contains "openrc start failure warns" "rc-service mtproxymax-telegra
 # ── OpenRC: boot-enable failure must not be reported as success ──
 reset_state openrc
 setup_telegram_service
-assert_success_contains "setup reports the bot as started" "Telegram 机器人服务已启动（OpenRC）"
+assert_success_contains "setup reports the maintenance worker as started" "后台维护服务已启动（OpenRC）"
 if [ -e "$RUNLEVELS_DIR/default/mtproxymax-telegram" ]; then
     assert_eq "boot-enable registers the service in the runlevel" "yes" "yes"
 else
